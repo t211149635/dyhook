@@ -1,0 +1,9 @@
+Package: com.local.awemeriskbypass
+Name: AwemeRiskBypass
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: 抖音小游戏环境检测拦截 / 注入版
+Maintainer: local
+Author: local
+Section: Tweaks
+Depends: firmware (>= 14.0)
