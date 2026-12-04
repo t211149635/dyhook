@@ -10,6 +10,6 @@ LIBRARY_NAME = MiniAppAdReward
 MiniAppAdReward_FILES = MiniAppAdReward.x
 MiniAppAdReward_CFLAGS = -fobjc-arc -fobjc-exceptions -Wno-deprecated-declarations -Wno-unused-function
 MiniAppAdReward_FRAMEWORKS = Foundation
-MiniAppAdReward_LDFLAGS = -Wl,-undefined,dynamic_lookup
+MiniAppAdReward_LDFLAGS = -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache
 
 include $(THEOS_MAKE_PATH)/library.mk
