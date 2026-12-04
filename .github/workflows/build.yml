@@ -1,0 +1,50 @@
+name: build-dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          export THEOS=$HOME/theos
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+          curl -L -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q /tmp/sdks.zip -d /tmp
+          cp -R /tmp/sdks-master/iPhoneOS16.5.sdk "$THEOS/sdks/" || \
+          cp -R $(ls -d /tmp/sdks-master/*.sdk | head -n1) "$THEOS/sdks/"
+          ls "$THEOS/sdks"
+
+      - name: Build
+        run: |
+          export THEOS=$HOME/theos
+          export PATH="$THEOS/bin:$PATH"
+          cd tweak
+          make clean || true
+          make
+          find .theos -name "*.dylib" -print
+
+      - name: Rename dylib and collect
+        run: |
+          mkdir -p artifacts
+          SRC=$(find tweak/.theos -name "libMiniAppAdReward.dylib" | head -n1)
+          if [ -z "$SRC" ]; then
+            echo "ERROR: libMiniAppAdReward.dylib not found"
+            find tweak/.theos -type f | head -50
+            exit 1
+          fi
+          cp "$SRC" artifacts/MiniAppAdReward.dylib
+          ls -la artifacts/
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniAppAdReward-dylib
+          path: artifacts/MiniAppAdReward.dylib
+          if-no-files-found: error
