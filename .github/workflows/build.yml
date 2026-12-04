@@ -22,6 +22,9 @@ jobs:
             cp -R "$(ls -d /tmp/theos-sdks/*.sdk | head -n1)" "$THEOS/sdks/"
           fi
           ls "$THEOS/sdks"
+          # ldid for codesign (Theos expects it in PATH)
+          brew install ldid || true
+          which ldid || echo "ldid missing"
 
       - name: Build
         run: |
