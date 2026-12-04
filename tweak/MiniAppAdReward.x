@@ -217,9 +217,10 @@ static void hook_session_didClose(id self, SEL _cmd, id videoAd, id info) {
         }
         // 有些实现把结束标记放在 session 自身属性上
         @try {
-            if ([self respondsToSelector:@selector(setIsEnded:)]) {
+            SEL endedSetter = sel_registerName("setIsEnded:");
+            if ([self respondsToSelector:endedSetter]) {
                 MARLog(@"  session setIsEnded:YES");
-                [(id)self setIsEnded:YES];
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(self, endedSetter, YES);
             }
         } @catch (NSException *e) { }
     } else {
