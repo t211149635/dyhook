@@ -14,11 +14,13 @@ jobs:
         run: |
           export THEOS=$HOME/theos
           git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
           mkdir -p "$THEOS/sdks"
-          curl -L -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
-          unzip -q /tmp/sdks.zip -d /tmp
-          cp -R /tmp/sdks-master/iPhoneOS16.5.sdk "$THEOS/sdks/" || \
-          cp -R $(ls -d /tmp/sdks-master/*.sdk | head -n1) "$THEOS/sdks/"
+          if [ -d /tmp/theos-sdks/iPhoneOS16.5.sdk ]; then
+            cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          else
+            cp -R "$(ls -d /tmp/theos-sdks/*.sdk | head -n1)" "$THEOS/sdks/"
+          fi
           ls "$THEOS/sdks"
 
       - name: Build
