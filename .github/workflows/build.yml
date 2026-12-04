@@ -38,9 +38,9 @@ jobs:
       - name: Rename dylib and collect
         run: |
           mkdir -p artifacts
-          SRC=$(find tweak/.theos -name "libMiniAppAdReward.dylib" | head -n1)
+          SRC=$(find tweak/.theos -name "MiniAppAdReward.dylib" -type f | head -n1)
           if [ -z "$SRC" ]; then
-            echo "ERROR: libMiniAppAdReward.dylib not found"
+            echo "ERROR: MiniAppAdReward.dylib not found"
             find tweak/.theos -type f | head -50
             exit 1
           fi
