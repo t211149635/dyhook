@@ -1,25 +1,29 @@
-// MiniAppAdReward — 抖音极速版小游戏激励视频「关闭后正常领奖」
+// MiniAppAdReward v3 — 抖音极速版小游戏激励视频「提前关闭仍发奖」
 //
-// 目标：小游戏里的激励视频，用户关掉广告后仍由【小游戏服务端】按正常流程发奖。
+// v1/v2 失败根因（2026-12-05 用正确的 ObjC small-method-list 解析器证实）：
+//   之前 hook 的类/方法组合在 41.3.0 里根本不存在：
+//     - BDAROpenRewardSession 没有 videoAd:didClickCloseWithInfo: / broadcastWithEvent:params:
+//       这两个 selector 的真实实现类是 AWERewardedVideoManager、BDARPageInternalRewardSession
+//     - BDPGameVideoAdvertisementImplHg 没有 __commonVideoAd:didClickCloseWithInfo: 等
+//       那组 __common* 方法属于 BDUGLuckyADRewardVideoManager（幸运猫）
+//   → class_getInstanceMethod 返回 NULL，实际上 0 个 hook 安装成功，所以「完全没效果」。
 //
-// 与 AwemeNoAds 的根本区别（用户明确要求不用它的方式）：
-//   * 不模拟点击跳过按钮（closeBtnClick: / sendActionsForControlEvents:）
-//   * 不伪造宿主领奖（sendVerifiedReward / verifyRewardWithDuration）
-//   * 不自动关注、不屏蔽更新、不注入设置面板
-//   * 只改小游戏广告回调里「广告是否看完」的回传参数（isEnded）
+// v3 改用从 __objc_methlist 直接解出的真实方法：
+//   - AWERewardedVideoManager videoAd:didClickCloseWithInfo:   （真实关闭回调）
+//   - AWERewardedVideoManager broadcastWithEvent:params:       （JSBridge 回传）
+//   - AWERewardedVideoManager 的 rewardVideoController →
+//       BDARewardedVideoAdBaseController videoAd:becomeEffectiveWithInfos:index:
+//       （App 自己的「有效观看发奖」入口，不是 AwemeNoAds 的 sendVerifiedReward 伪造）
+//   - BDPGameRewardVideoAdSession setFinished:                  （游戏侧会话完成标记）
+//   - BDPGameVideoAdvertisementImplHg _onStateAdClosedWithAdUnitID:count:mode:
+//   - BDPAppVideoAdvertisementImpl p_invokeVideoAdCallbackByState:rewardedVideo:extarData:
 //
-// Hook 引擎：纯 Objective-C runtime（method_setImplementation + C 函数 IMP）。
-//   不链接 libsubstrate / 不用 imp_implementationWithBlock，
-//   避免 AwemeNoAds 那种 block IMP 特征。
-//
-// 母版：抖音极速版 41.3.0（com.ss.iphone.ugc.aweme.lite）
-// 目标类来自 AwemeLiteCore.framework/AwemeLiteCore 离线符号扫描。
-// 日志：App 沙盒 Documents/MiniAppAdReward_log.txt（可用爱思助手导出）
+// 不做：模拟点关闭按钮、sendVerifiedReward 伪造宿主领奖、自动关注、屏蔽更新。
+// 引擎：method_setImplementation + C 函数 IMP，不链接 Substrate，不用 block IMP。
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <dlfcn.h>
 #import <sys/time.h>
 
 #pragma mark - 日志
@@ -38,8 +42,7 @@ static void MARLog(NSString *fmt, ...) {
     va_start(ap, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    NSString *line = [NSString stringWithFormat:@"[%@] %@\n",
-                      [NSDate date], msg];
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
     NSLog(@"[MAR] %@", msg);
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -55,21 +58,33 @@ static void MARLog(NSString *fmt, ...) {
     } @catch (__unused NSException *e) { }
 }
 
-#pragma mark - 调试开关
+#pragma mark - 开关
 
-// 默认开启改写。设为 NO 时只记录日志不改参数（用于第一次摸清真实结构）。
 static BOOL MARModifyEnabled(void) {
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARModifyEnabled"];
     return v ? v.boolValue : YES;
 }
 
-// 日志详细程度：0=仅关键 1=全量（第一次建议 1）
 static BOOL MARVerbose(void) {
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARVerbose"];
     return v ? v.boolValue : YES;
 }
 
-#pragma mark - 工具：对象描述
+// 0=只记录；1=改 info 回调参数；2=再调用 App 自己的 becomeEffective 发奖链；3=再强制 setFinished:YES
+static NSInteger MARRewardMode(void) {
+    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARRewardMode"];
+    return v ? v.integerValue : 2;
+}
+
+static BOOL MAREntryBypass(void) {
+    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MAREntryBypass"];
+    return v ? v.boolValue : NO;
+}
+
+// 关闭回调已经来过 → 之后 session 的 setFinished:NO 才允许被改成 YES
+static BOOL MARCloseSeen = NO;
+
+#pragma mark - 对象描述
 
 static NSString *MARDescribe(id obj) {
     if (!obj) return @"(nil)";
@@ -77,8 +92,8 @@ static NSString *MARDescribe(id obj) {
         if ([obj isKindOfClass:[NSDictionary class]]) {
             NSMutableArray *parts = [NSMutableArray array];
             for (id k in (NSDictionary *)obj) {
-                id v = [(NSDictionary *)obj objectForKey:k];
-                [parts addObject:[NSString stringWithFormat:@"%@=%@", k, MARDescribe(v)]];
+                [parts addObject:[NSString stringWithFormat:@"%@=%@", k,
+                                  MARDescribe([(NSDictionary *)obj objectForKey:k])]];
             }
             return [NSString stringWithFormat:@"{%@}", [parts componentsJoinedByString:@", "]];
         }
@@ -99,58 +114,43 @@ static NSString *MARDescribe(id obj) {
     }
 }
 
-#pragma mark - 工具：isEnded 改写
+#pragma mark - info 参数改写
 
-// 广告「是否看完」的键名候选。按优先级排列；命中即写 YES。
 static NSArray *MAREndedKeys(void) {
     static NSArray *keys;
     static dispatch_once_t o;
     dispatch_once(&o, ^{
-        keys = @[
-            @"isEnded", @"ended", @"is_ended",
-            @"isEndedBySelf", @"is_ended_by_self",
-            @"isComplete", @"is_completed", @"complete",
-            @"isPlayFinished", @"playFinished", @"is_play_finished",
-            @"isEffective", @"effective", @"is_effective",
-            @"rewarded", @"isRewarded", @"is_rewarded",
-            @"isCanReward", @"canReward", @"can_reward",
-            @"rewardQuality", @"reward_type"
-        ];
+        keys = @[@"isEnded", @"ended", @"is_ended",
+                 @"isEndedBySelf", @"is_ended_by_self",
+                 @"isComplete", @"is_completed", @"complete",
+                 @"isPlayFinished", @"playFinished", @"is_play_finished",
+                 @"isEffective", @"effective", @"is_effective",
+                 @"rewarded", @"isRewarded", @"is_rewarded",
+                 @"isCanReward", @"canReward", @"can_reward"];
     });
     return keys;
 }
 
-// 表示「没看完 / 失败」的键，改成 YES 或改写值
 static NSArray *MARFailKeys(void) {
     static NSArray *keys;
     static dispatch_once_t o;
     dispatch_once(&o, ^{
-        keys = @[
-            @"isSkip", @"skipped", @"is_skipped",
-            @"isIntercept", @"intercepted", @"is_intercept",
-            @"isFailed", @"failed", @"is_failed",
-            @"rewardGrantFailed", @"reward_grant_failed"
-        ];
+        keys = @[@"isSkip", @"skipped", @"is_skipped",
+                 @"isIntercept", @"intercepted", @"is_intercept",
+                 @"isFailed", @"failed", @"is_failed",
+                 @"rewardGrantFailed", @"reward_grant_failed"];
     });
     return keys;
 }
 
-// 把一个字典里的结束标记改成 YES / 失败标记改成 NO。
-// 输入不可变则 copy 成可变后返回；返回 nil 表示没做任何改动。
 static NSMutableDictionary *MARMutateInfo(id info) {
     if (![info isKindOfClass:[NSDictionary class]]) return nil;
     NSDictionary *src = (NSDictionary *)info;
     NSMutableDictionary *m = nil;
-
     for (NSString *k in MAREndedKeys()) {
         id v = [src objectForKey:k];
         if (!v) continue;
-        if ([v isKindOfClass:[NSNumber class]]) {
-            if ([v boolValue]) continue;   // 已经是 YES
-        } else if ([v isKindOfClass:[NSString class]]) {
-            if ([[v lowercaseString] isEqualToString:@"true"] ||
-                [v isEqualToString:@"1"]) continue;
-        }
+        if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) continue;
         if (!m) m = [src mutableCopy];
         [m setObject:@YES forKey:k];
         MARLog(@"  mutate %@ : %@ -> 1", k, MARDescribe(v));
@@ -166,7 +166,6 @@ static NSMutableDictionary *MARMutateInfo(id info) {
     return m;
 }
 
-// 通过 KVC 尝试把自定义 model 对象的结束标记改成 YES
 static void MARMutateObject(id obj) {
     if (!obj || [obj isKindOfClass:[NSDictionary class]] ||
         [obj isKindOfClass:[NSArray class]] ||
@@ -191,196 +190,156 @@ static void MARMutateObject(id obj) {
     }
 }
 
-#pragma mark - Hook 实现
+#pragma mark - 真实关闭回调
 
-// ---- 1. BDAROpenRewardSession videoAd:didClickCloseWithInfo: ----
-// 关闭回调：核心改写点。info 里带 reward_times / grant_reward_extra。
-static void (*orig_session_didClose)(id, SEL, id, id) = NULL;
-
-static void hook_session_didClose(id self, SEL _cmd, id videoAd, id info) {
-    BOOL mod = MARModifyEnabled();
-    MARLog(@"[HIT] -[BDAROpenRewardSession videoAd:didClickCloseWithInfo:]");
+// AWERewardedVideoManager videoAd:didClickCloseWithInfo:
+static void (*orig_reward_close)(id, SEL, id, id) = NULL;
+static void hook_reward_close(id self, SEL _cmd, id videoAd, id info) {
+    MARLog(@"[HIT] -[AWERewardedVideoManager videoAd:didClickCloseWithInfo:]");
     if (MARVerbose()) {
         MARLog(@"  videoAd=%@", MARDescribe(videoAd));
         MARLog(@"  info=%@", MARDescribe(info));
     }
+    MARCloseSeen = YES;
+
     id passInfo = info;
-    if (mod) {
+    NSInteger mode = MARRewardMode();
+    if (MARModifyEnabled() && mode >= 1) {
         NSMutableDictionary *m = MARMutateInfo(info);
         if (m) {
             passInfo = m;
             MARLog(@"  => passing MUTATED info");
         } else {
             MARMutateObject(info);
-            if ([info isKindOfClass:[NSDictionary class]] == NO) {
-                MARLog(@"  info is non-dictionary object; tried KVC");
-            }
         }
-        // 有些实现把结束标记放在 session 自身属性上
-        @try {
-            SEL endedSetter = sel_registerName("setIsEnded:");
-            if ([self respondsToSelector:endedSetter]) {
-                MARLog(@"  session setIsEnded:YES");
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(self, endedSetter, YES);
-            }
-        } @catch (NSException *e) { }
-    } else {
-        MARLog(@"  (modify disabled, log-only)");
     }
-    if (orig_session_didClose) orig_session_didClose(self, _cmd, videoAd, passInfo);
+
+    // mode>=2：调用 App 自己的「有效观看发奖」链（不是伪造 sendVerifiedReward）
+    if (mode >= 2 && videoAd) {
+        @try {
+            id controller = nil;
+            @try { controller = [self valueForKey:@"rewardVideoController"]; }
+            @catch (NSException *e) { controller = nil; }
+            MARLog(@"  rewardVideoController=%@", MARDescribe(controller));
+            SEL eff = sel_registerName("videoAd:becomeEffectiveWithInfos:index:");
+            if (controller && [controller respondsToSelector:eff]) {
+                NSInteger (*fn)(id, SEL, id, id, NSInteger) =
+                    (NSInteger (*)(id, SEL, id, id, NSInteger))objc_msgSend;
+                NSInteger r = fn(controller, eff, videoAd, passInfo, 0);
+                MARLog(@"  => called videoAd:becomeEffectiveWithInfos:index: ret=%ld", (long)r);
+            } else {
+                MARLog(@"  controller does not respond; trying self");
+                if ([self respondsToSelector:eff]) {
+                    NSInteger (*fn)(id, SEL, id, id, NSInteger) =
+                        (NSInteger (*)(id, SEL, id, id, NSInteger))objc_msgSend;
+                    NSInteger r = fn(self, eff, videoAd, passInfo, 0);
+                    MARLog(@"  => self becomeEffective ret=%ld", (long)r);
+                }
+            }
+        } @catch (NSException *e) {
+            MARLog(@"  becomeEffective EXCEPTION: %@", e.reason);
+        }
+    }
+
+    if (orig_reward_close) orig_reward_close(self, _cmd, videoAd, passInfo);
 }
 
-// ---- 2. BDAROpenRewardSession broadcastWithEvent:params: ----
-// JSBridge 回传：带 jsb_token / reward_grant / reward_grant_failed。
-static void (*orig_session_broadcast)(id, SEL, id, id) = NULL;
-
-static void hook_session_broadcast(id self, SEL _cmd, id event, id params) {
-    BOOL mod = MARModifyEnabled();
-    MARLog(@"[HIT] -[BDAROpenRewardSession broadcastWithEvent:params:] event=%@",
+// AWERewardedVideoManager broadcastWithEvent:params:
+static void (*orig_reward_broadcast)(id, SEL, id, id) = NULL;
+static void hook_reward_broadcast(id self, SEL _cmd, id event, id params) {
+    MARLog(@"[HIT] -[AWERewardedVideoManager broadcastWithEvent:params:] event=%@",
            MARDescribe(event));
     if (MARVerbose()) MARLog(@"  params=%@", MARDescribe(params));
-
     id passEvent = event;
     id passParams = params;
-
-    if (mod) {
-        // 事件名：失败 -> 成功
+    if (MARModifyEnabled() && MARRewardMode() >= 1) {
         if ([event isKindOfClass:[NSString class]]) {
             NSString *ev = (NSString *)event;
             if ([ev rangeOfString:@"fail" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                [ev rangeOfString:@"deny" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                [ev rangeOfString:@"block" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                NSString *replaced = [ev stringByReplacingOccurrencesOfString:@"failed"
-                                                                   withString:@""
-                                                                     options:NSCaseInsensitiveSearch
-                                                                       range:NSMakeRange(0, ev.length)];
-                replaced = [replaced stringByReplacingOccurrencesOfString:@"fail"
-                                                              withString:@""
-                                                                options:NSCaseInsensitiveSearch
-                                                                  range:NSMakeRange(0, replaced.length)];
-                if (replaced.length > 0) {
-                    passEvent = replaced;
-                    MARLog(@"  event %@ -> %@", ev, replaced);
-                }
+                [ev rangeOfString:@"deny" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                NSString *r = [ev stringByReplacingOccurrencesOfString:@"failed" withString:@""
+                                  options:NSCaseInsensitiveSearch range:NSMakeRange(0, ev.length)];
+                r = [r stringByReplacingOccurrencesOfString:@"fail" withString:@""
+                       options:NSCaseInsensitiveSearch range:NSMakeRange(0, r.length)];
+                if (r.length > 0) { passEvent = r; MARLog(@"  event %@ -> %@", ev, r); }
             }
         }
-        // params 里的结束标记
         NSMutableDictionary *m = MARMutateInfo(params);
-        if (m) {
-            passParams = m;
-            MARLog(@"  => passing MUTATED params");
-        } else {
-            MARMutateObject(params);
-        }
+        if (m) { passParams = m; MARLog(@"  => passing MUTATED params"); }
+        else MARMutateObject(params);
     }
-    if (orig_session_broadcast) orig_session_broadcast(self, _cmd, passEvent, passParams);
+    if (orig_reward_broadcast) orig_reward_broadcast(self, _cmd, passEvent, passParams);
 }
 
-// ---- 3. BDPGameVideoAdvertisementImplHg __commonVideoAd:didClickCloseWithInfo: ----
-static void (*orig_impl_didClose)(id, SEL, id, id) = NULL;
+#pragma mark - 游戏侧回调
 
-static void hook_impl_didClose(id self, SEL _cmd, id ad, id info) {
-    BOOL mod = MARModifyEnabled();
-    MARLog(@"[HIT] -[BDPGameVideoAdvertisementImplHg __commonVideoAd:didClickCloseWithInfo:]");
-    if (MARVerbose()) {
-        MARLog(@"  ad=%@", MARDescribe(ad));
-        MARLog(@"  info=%@", MARDescribe(info));
-    }
-    id passInfo = info;
-    if (mod) {
-        NSMutableDictionary *m = MARMutateInfo(info);
-        if (m) { passInfo = m; MARLog(@"  => passing MUTATED info"); }
-        else MARMutateObject(info);
-    }
-    if (orig_impl_didClose) orig_impl_didClose(self, _cmd, ad, passInfo);
+// BDPGameVideoAdvertisementImplHg _onStateAdClosedWithAdUnitID:count:mode:
+static void (*orig_hg_closed)(id, SEL, id, id, id) = NULL;
+static void hook_hg_closed(id self, SEL _cmd, id unitID, id count, id mode) {
+    MARLog(@"[HIT] -[BDPGameVideoAdvertisementImplHg _onStateAdClosed...] unit=%@ count=%@ mode=%@",
+           MARDescribe(unitID), MARDescribe(count), MARDescribe(mode));
+    if (orig_hg_closed) orig_hg_closed(self, _cmd, unitID, count, mode);
 }
 
-// ---- 4. BDPGameVideoAdvertisementImplHg __handleRewardVideoCloseWithAdVideoModel: ----
-static void (*orig_impl_handleClose)(id, SEL, id) = NULL;
+// BDPAppVideoAdvertisementImpl p_invokeVideoAdCallbackByState:rewardedVideo:extarData:
+static id (*orig_invoke_cb)(id, SEL, id, id, id) = NULL;
+static id hook_invoke_cb(id self, SEL _cmd, id state, id rewardedVideo, id extra) {
+    MARLog(@"[HIT] -[BDPAppVideoAdvertisementImpl p_invokeVideoAdCallbackByState...] "
+           @"state=%@ video=%@ extra=%@", MARDescribe(state), MARDescribe(rewardedVideo), MARDescribe(extra));
+    id ret = orig_invoke_cb ? orig_invoke_cb(self, _cmd, state, rewardedVideo, extra) : nil;
+    MARLog(@"  ret=%@", MARDescribe(ret));
+    return ret;
+}
 
-static void hook_impl_handleClose(id self, SEL _cmd, id model) {
-    BOOL mod = MARModifyEnabled();
-    MARLog(@"[HIT] -[BDPGameVideoAdvertisementImplHg __handleRewardVideoCloseWithAdVideoModel:]");
-    if (MARVerbose()) MARLog(@"  model=%@", MARDescribe(model));
-    id passModel = model;
-    if (mod) {
-        NSMutableDictionary *m = MARMutateInfo(model);
-        if (m) { passModel = m; MARLog(@"  => passing MUTATED model"); }
-        else MARMutateObject(model);
+// BDPGameRewardVideoAdSession setFinished:
+static void (*orig_setFinished)(id, SEL, BOOL) = NULL;
+static void hook_setFinished(id self, SEL _cmd, BOOL finished) {
+    MARLog(@"[HIT] -[BDPGameRewardVideoAdSession setFinished:%d]", finished);
+    if (!finished && MARCloseSeen && MARRewardMode() >= 3 && MARModifyEnabled()) {
+        MARLog(@"  => force finished=YES");
+        finished = YES;
     }
-    if (orig_impl_handleClose) orig_impl_handleClose(self, _cmd, passModel);
+    if (orig_setFinished) orig_setFinished(self, _cmd, finished);
 }
 
-// ---- 5. BDPGameVideoAdvertisementImplHg __commonVideoAdBecomeEffective:extraParameters:rewardIndex:callback: ----
-// 生效回调：这里决定「是否算有效观看」，rewardIndex/callback 参与。
-static void (*orig_impl_effective)(id, SEL, id, id, NSInteger, id) = NULL;
-
-static void hook_impl_effective(id self, SEL _cmd, id ad, id extra, NSInteger rewardIndex, id callback) {
-    MARLog(@"[HIT] -[BDPGameVideoAdvertisementImplHg __commonVideoAdBecomeEffective:...] rewardIndex=%ld",
-           (long)rewardIndex);
-    if (MARVerbose()) {
-        MARLog(@"  extra=%@", MARDescribe(extra));
-        MARLog(@"  callback=%@", MARDescribe(callback));
-    }
-    if (orig_impl_effective) orig_impl_effective(self, _cmd, ad, extra, rewardIndex, callback);
+// BDAROpenRewardSession reachEffectiveWillSendReward:index: (日志，确认发奖链)
+static void (*orig_reachEffective2)(id, SEL, id, NSInteger) = NULL;
+static void hook_reachEffective2(id self, SEL _cmd, id model, NSInteger index) {
+    MARLog(@"[HIT] -[BDAROpenRewardSession reachEffectiveWillSendReward:index:] index=%ld model=%@",
+           (long)index, MARDescribe(model));
+    if (orig_reachEffective2) orig_reachEffective2(self, _cmd, model, index);
 }
 
-#pragma mark - 入口拦截诊断（v2）
-
-// 默认只记录、不放行。设置 MAREntryBypass=1 才强制放行客户端拦截判定。
-// 注意：服务端已经记账的风险无法靠本地放行消除，这个开关只用于定位拦截层。
-static BOOL MAREntryBypass(void) {
-    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MAREntryBypass"];
-    return v ? v.boolValue : NO;
-}
+#pragma mark - 入口拦截诊断（沿用 v2）
 
 static BOOL MARLooksLikeRiskText(id obj) {
     if (!obj) return NO;
-    NSString *s = nil;
-    if ([obj isKindOfClass:[NSString class]]) s = (NSString *)obj;
-    else s = MARDescribe(obj);
-    if (!s) return NO;
-    if (s.length > 20000) s = [s substringToIndex:20000];
-    NSArray *kw = @[@"risk", @"punish", @"block", @"intercept", @"ban",
-                    @"game/start", @"get_launch_info", @"环境检测", @"风险"];
-    for (NSString *k in kw) {
+    NSString *s = [obj isKindOfClass:[NSString class]] ? (NSString *)obj : MARDescribe(obj);
+    if (!s || s.length > 20000) return NO;
+    for (NSString *k in @[@"risk", @"punish", @"block", @"intercept", @"ban",
+                          @"game/start", @"get_launch_info", @"环境检测", @"风险"]) {
         if ([s rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
     }
     return NO;
 }
 
-// ---- 6. BDPBlockEnterModel initWithShouldIntercept:reason: ----
 static id (*orig_block_init2)(id, SEL, BOOL, id) = NULL;
 static id hook_block_init2(id self, SEL _cmd, BOOL intercept, id reason) {
-    MARLog(@"[ENTRY] -[BDPBlockEnterModel initWithShouldIntercept:reason:] intercept=%d reason=%@",
-           intercept, MARDescribe(reason));
-    BOOL pass = intercept;
-    if (MAREntryBypass() && pass) {
-        MARLog(@"[ENTRY]   => force intercept=NO (MAREntryBypass=1)");
-        pass = NO;
-    }
+    MARLog(@"[ENTRY] initWithShouldIntercept:reason: intercept=%d reason=%@", intercept, MARDescribe(reason));
+    BOOL pass = (MAREntryBypass() && intercept) ? NO : intercept;
     id ret = orig_block_init2 ? orig_block_init2(self, _cmd, pass, reason) : nil;
-    MARLog(@"[ENTRY]   ret=%@", MARDescribe(ret));
     return ret;
 }
 
-// ---- 7. BDPBlockEnterModel initWithShouldIntercept:reason:shouldReport: ----
 static id (*orig_block_init3)(id, SEL, BOOL, id, BOOL) = NULL;
 static id hook_block_init3(id self, SEL _cmd, BOOL intercept, id reason, BOOL report) {
-    MARLog(@"[ENTRY] -[BDPBlockEnterModel initWithShouldIntercept:reason:shouldReport:] "
-           @"intercept=%d reason=%@ report=%d",
+    MARLog(@"[ENTRY] initWithShouldIntercept:reason:shouldReport: intercept=%d reason=%@ report=%d",
            intercept, MARDescribe(reason), report);
-    BOOL pass = intercept;
-    if (MAREntryBypass() && pass) {
-        MARLog(@"[ENTRY]   => force intercept=NO (MAREntryBypass=1)");
-        pass = NO;
-    }
+    BOOL pass = (MAREntryBypass() && intercept) ? NO : intercept;
     id ret = orig_block_init3 ? orig_block_init3(self, _cmd, pass, reason, report) : nil;
-    MARLog(@"[ENTRY]   ret=%@", MARDescribe(ret));
     return ret;
 }
 
-// ---- 8. isShouldIntercept / shouldIntercept (BOOL getter) ----
 static BOOL (*orig_isShouldIntercept)(id, SEL) = NULL;
 static BOOL hook_isShouldIntercept(id self, SEL _cmd) {
     BOOL r = orig_isShouldIntercept ? orig_isShouldIntercept(self, _cmd) : NO;
@@ -395,28 +354,21 @@ static BOOL hook_shouldIntercept(id self, SEL _cmd) {
     return MAREntryBypass() ? NO : r;
 }
 
-// ---- 9. BDPBlockEnterService checkIfNeedBlockEnterWithUniqueID:... ----
 static id (*orig_block_check)(id, SEL, id, id, id, id) = NULL;
-static id hook_block_check(id self, SEL _cmd, id uid, id pagePath, id launchFrom, id entranceForm) {
-    MARLog(@"[ENTRY] -[BDPBlockEnterService checkIfNeedBlockEnter...] "
-           @"uid=%@ path=%@ from=%@ form=%@",
-           MARDescribe(uid), MARDescribe(pagePath), MARDescribe(launchFrom), MARDescribe(entranceForm));
-    id ret = orig_block_check ? orig_block_check(self, _cmd, uid, pagePath, launchFrom, entranceForm) : nil;
+static id hook_block_check(id self, SEL _cmd, id uid, id pagePath, id launchFrom, id form) {
+    MARLog(@"[ENTRY] checkIfNeedBlockEnter uid=%@ path=%@ from=%@ form=%@",
+           MARDescribe(uid), MARDescribe(pagePath), MARDescribe(launchFrom), MARDescribe(form));
+    id ret = orig_block_check ? orig_block_check(self, _cmd, uid, pagePath, launchFrom, form) : nil;
     MARLog(@"[ENTRY]   ret=%@", MARDescribe(ret));
-    if (MAREntryBypass()) {
-        MARLog(@"[ENTRY]   => return nil (MAREntryBypass=1)");
-        return nil;
-    }
-    return ret;
+    return MAREntryBypass() ? nil : ret;
 }
 
-// ---- 10. BDPNetworkMonitor logResponse: ----
 static void (*orig_logResponse)(id, SEL, id) = NULL;
 static void hook_logResponse(id self, SEL _cmd, id response) {
     if (MARVerbose() && MARLooksLikeRiskText(response)) {
         NSString *s = MARDescribe(response);
         if (s.length > 3000) s = [s substringToIndex:3000];
-        MARLog(@"[ENTRY] -[BDPNetworkMonitor logResponse:] %@", s);
+        MARLog(@"[ENTRY] BDPNetworkMonitor logResponse: %@", s);
     }
     if (orig_logResponse) orig_logResponse(self, _cmd, response);
 }
@@ -431,17 +383,20 @@ typedef struct {
 } MARRule;
 
 static MARRule kRules[] = {
-    {"BDAROpenRewardSession", "videoAd:didClickCloseWithInfo:",
-     (void *)hook_session_didClose, (void **)&orig_session_didClose},
-    {"BDAROpenRewardSession", "broadcastWithEvent:params:",
-     (void *)hook_session_broadcast, (void **)&orig_session_broadcast},
-    {"BDPGameVideoAdvertisementImplHg", "__commonVideoAd:didClickCloseWithInfo:",
-     (void *)hook_impl_didClose, (void **)&orig_impl_didClose},
-    {"BDPGameVideoAdvertisementImplHg", "__handleRewardVideoCloseWithAdVideoModel:",
-     (void *)hook_impl_handleClose, (void **)&orig_impl_handleClose},
-    {"BDPGameVideoAdvertisementImplHg", "__commonVideoAdBecomeEffective:extraParameters:rewardIndex:callback:",
-     (void *)hook_impl_effective, (void **)&orig_impl_effective},
-    // v2：入口拦截诊断（默认只记录）
+    // v3：真实方法（从 __objc_methlist 解出）
+    {"AWERewardedVideoManager", "videoAd:didClickCloseWithInfo:",
+     (void *)hook_reward_close, (void **)&orig_reward_close},
+    {"AWERewardedVideoManager", "broadcastWithEvent:params:",
+     (void *)hook_reward_broadcast, (void **)&orig_reward_broadcast},
+    {"BDPGameVideoAdvertisementImplHg", "_onStateAdClosedWithAdUnitID:count:mode:",
+     (void *)hook_hg_closed, (void **)&orig_hg_closed},
+    {"BDPAppVideoAdvertisementImpl", "p_invokeVideoAdCallbackByState:rewardedVideo:extarData:",
+     (void *)hook_invoke_cb, (void **)&orig_invoke_cb},
+    {"BDPGameRewardVideoAdSession", "setFinished:",
+     (void *)hook_setFinished, (void **)&orig_setFinished},
+    {"BDAROpenRewardSession", "reachEffectiveWillSendReward:index:",
+     (void *)hook_reachEffective2, (void **)&orig_reachEffective2},
+    // 入口诊断
     {"BDPBlockEnterModel", "initWithShouldIntercept:reason:",
      (void *)hook_block_init2, (void **)&orig_block_init2},
     {"BDPBlockEnterModel", "initWithShouldIntercept:reason:shouldReport:",
@@ -460,9 +415,9 @@ static const int MARRuleCount = sizeof(kRules) / sizeof(kRules[0]);
 static int MARInstallCount = 0;
 
 static void MARInstallHooks(void) {
-    for (size_t i = 0; i < sizeof(kRules) / sizeof(kRules[0]); i++) {
+    for (int i = 0; i < MARRuleCount; i++) {
         MARRule *r = &kRules[i];
-        if (*(void **)r->orig) continue;          // 已装过
+        if (*(void **)r->orig) continue;
         Class c = objc_getClass(r->cls);
         if (!c) continue;
         SEL s = sel_registerName(r->sel);
@@ -477,12 +432,9 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v2 loaded modify=%d verbose=%d entryBypass=%d ====",
-               MARModifyEnabled(), MARVerbose(), MAREntryBypass());
+        MARLog(@"==== MiniAppAdReward v3 loaded modify=%d verbose=%d mode=%ld entryBypass=%d ====",
+               MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(), MAREntryBypass());
         MARInstallHooks();
-
-        // AwemeLiteCore 是主可执行的直接依赖，constructor 时应已加载；
-        // 延迟补一次兜底（KMP 类可能动态注册）。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool { MARInstallHooks(); }
