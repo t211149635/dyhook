@@ -325,6 +325,102 @@ static void hook_impl_effective(id self, SEL _cmd, id ad, id extra, NSInteger re
     if (orig_impl_effective) orig_impl_effective(self, _cmd, ad, extra, rewardIndex, callback);
 }
 
+#pragma mark - 入口拦截诊断（v2）
+
+// 默认只记录、不放行。设置 MAREntryBypass=1 才强制放行客户端拦截判定。
+// 注意：服务端已经记账的风险无法靠本地放行消除，这个开关只用于定位拦截层。
+static BOOL MAREntryBypass(void) {
+    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MAREntryBypass"];
+    return v ? v.boolValue : NO;
+}
+
+static BOOL MARLooksLikeRiskText(id obj) {
+    if (!obj) return NO;
+    NSString *s = nil;
+    if ([obj isKindOfClass:[NSString class]]) s = (NSString *)obj;
+    else s = MARDescribe(obj);
+    if (!s) return NO;
+    if (s.length > 20000) s = [s substringToIndex:20000];
+    NSArray *kw = @[@"risk", @"punish", @"block", @"intercept", @"ban",
+                    @"game/start", @"get_launch_info", @"环境检测", @"风险"];
+    for (NSString *k in kw) {
+        if ([s rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+// ---- 6. BDPBlockEnterModel initWithShouldIntercept:reason: ----
+static id (*orig_block_init2)(id, SEL, BOOL, id) = NULL;
+static id hook_block_init2(id self, SEL _cmd, BOOL intercept, id reason) {
+    MARLog(@"[ENTRY] -[BDPBlockEnterModel initWithShouldIntercept:reason:] intercept=%d reason=%@",
+           intercept, MARDescribe(reason));
+    BOOL pass = intercept;
+    if (MAREntryBypass() && pass) {
+        MARLog(@"[ENTRY]   => force intercept=NO (MAREntryBypass=1)");
+        pass = NO;
+    }
+    id ret = orig_block_init2 ? orig_block_init2(self, _cmd, pass, reason) : nil;
+    MARLog(@"[ENTRY]   ret=%@", MARDescribe(ret));
+    return ret;
+}
+
+// ---- 7. BDPBlockEnterModel initWithShouldIntercept:reason:shouldReport: ----
+static id (*orig_block_init3)(id, SEL, BOOL, id, BOOL) = NULL;
+static id hook_block_init3(id self, SEL _cmd, BOOL intercept, id reason, BOOL report) {
+    MARLog(@"[ENTRY] -[BDPBlockEnterModel initWithShouldIntercept:reason:shouldReport:] "
+           @"intercept=%d reason=%@ report=%d",
+           intercept, MARDescribe(reason), report);
+    BOOL pass = intercept;
+    if (MAREntryBypass() && pass) {
+        MARLog(@"[ENTRY]   => force intercept=NO (MAREntryBypass=1)");
+        pass = NO;
+    }
+    id ret = orig_block_init3 ? orig_block_init3(self, _cmd, pass, reason, report) : nil;
+    MARLog(@"[ENTRY]   ret=%@", MARDescribe(ret));
+    return ret;
+}
+
+// ---- 8. isShouldIntercept / shouldIntercept (BOOL getter) ----
+static BOOL (*orig_isShouldIntercept)(id, SEL) = NULL;
+static BOOL hook_isShouldIntercept(id self, SEL _cmd) {
+    BOOL r = orig_isShouldIntercept ? orig_isShouldIntercept(self, _cmd) : NO;
+    MARLog(@"[ENTRY] -[%@ isShouldIntercept] -> %d", NSStringFromClass([self class]), r);
+    return MAREntryBypass() ? NO : r;
+}
+
+static BOOL (*orig_shouldIntercept)(id, SEL) = NULL;
+static BOOL hook_shouldIntercept(id self, SEL _cmd) {
+    BOOL r = orig_shouldIntercept ? orig_shouldIntercept(self, _cmd) : NO;
+    MARLog(@"[ENTRY] -[%@ shouldIntercept] -> %d", NSStringFromClass([self class]), r);
+    return MAREntryBypass() ? NO : r;
+}
+
+// ---- 9. BDPBlockEnterService checkIfNeedBlockEnterWithUniqueID:... ----
+static id (*orig_block_check)(id, SEL, id, id, id, id) = NULL;
+static id hook_block_check(id self, SEL _cmd, id uid, id pagePath, id launchFrom, id entranceForm) {
+    MARLog(@"[ENTRY] -[BDPBlockEnterService checkIfNeedBlockEnter...] "
+           @"uid=%@ path=%@ from=%@ form=%@",
+           MARDescribe(uid), MARDescribe(pagePath), MARDescribe(launchFrom), MARDescribe(entranceForm));
+    id ret = orig_block_check ? orig_block_check(self, _cmd, uid, pagePath, launchFrom, entranceForm) : nil;
+    MARLog(@"[ENTRY]   ret=%@", MARDescribe(ret));
+    if (MAREntryBypass()) {
+        MARLog(@"[ENTRY]   => return nil (MAREntryBypass=1)");
+        return nil;
+    }
+    return ret;
+}
+
+// ---- 10. BDPNetworkMonitor logResponse: ----
+static void (*orig_logResponse)(id, SEL, id) = NULL;
+static void hook_logResponse(id self, SEL _cmd, id response) {
+    if (MARVerbose() && MARLooksLikeRiskText(response)) {
+        NSString *s = MARDescribe(response);
+        if (s.length > 3000) s = [s substringToIndex:3000];
+        MARLog(@"[ENTRY] -[BDPNetworkMonitor logResponse:] %@", s);
+    }
+    if (orig_logResponse) orig_logResponse(self, _cmd, response);
+}
+
 #pragma mark - 安装
 
 typedef struct {
@@ -345,8 +441,22 @@ static MARRule kRules[] = {
      (void *)hook_impl_handleClose, (void **)&orig_impl_handleClose},
     {"BDPGameVideoAdvertisementImplHg", "__commonVideoAdBecomeEffective:extraParameters:rewardIndex:callback:",
      (void *)hook_impl_effective, (void **)&orig_impl_effective},
+    // v2：入口拦截诊断（默认只记录）
+    {"BDPBlockEnterModel", "initWithShouldIntercept:reason:",
+     (void *)hook_block_init2, (void **)&orig_block_init2},
+    {"BDPBlockEnterModel", "initWithShouldIntercept:reason:shouldReport:",
+     (void *)hook_block_init3, (void **)&orig_block_init3},
+    {"BDPBlockEnterModel", "isShouldIntercept",
+     (void *)hook_isShouldIntercept, (void **)&orig_isShouldIntercept},
+    {"BDPBlockEnterModel", "shouldIntercept",
+     (void *)hook_shouldIntercept, (void **)&orig_shouldIntercept},
+    {"BDPBlockEnterService", "checkIfNeedBlockEnterWithUniqueID:pagePath:launchFrom:entranceForm:",
+     (void *)hook_block_check, (void **)&orig_block_check},
+    {"BDPNetworkMonitor", "logResponse:",
+     (void *)hook_logResponse, (void **)&orig_logResponse},
 };
 
+static const int MARRuleCount = sizeof(kRules) / sizeof(kRules[0]);
 static int MARInstallCount = 0;
 
 static void MARInstallHooks(void) {
@@ -367,8 +477,8 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward loaded modify=%d verbose=%d ====",
-               MARModifyEnabled(), MARVerbose());
+        MARLog(@"==== MiniAppAdReward v2 loaded modify=%d verbose=%d entryBypass=%d ====",
+               MARModifyEnabled(), MARVerbose(), MAREntryBypass());
         MARInstallHooks();
 
         // AwemeLiteCore 是主可执行的直接依赖，constructor 时应已加载；
@@ -381,7 +491,7 @@ __attribute__((constructor)) static void MARInit(void) {
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 MARInstallHooks();
-                MARLog(@"[STATUS] installed=%d/5", MARInstallCount);
+                MARLog(@"[STATUS] installed=%d/%d", MARInstallCount, MARRuleCount);
             }
         });
     }
