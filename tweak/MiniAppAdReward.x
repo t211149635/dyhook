@@ -1,4 +1,4 @@
-// MiniAppAdReward v17 — 汽水专用：hook 真实类 BDARVLynxViewController，激励达成即 close
+// MiniAppAdReward v18 — 汽水专用：v16 逻辑（6s->2s）+ 去掉所有诊断弹窗
 //
 // v16（2026-12-06）：用户截图证实 videoAd:didClickCloseWithInfo: 命中（领奖链通），
 //   缺的是主动关闭。hook show:retainTime:title:/videoAdDidLoadSuccess: 抓真实广告对象，
@@ -140,108 +140,13 @@ static void MARLog(NSString *fmt, ...) {
 
 #pragma mark - v11 弹窗自检（不依赖通知权限，重签包里 100% 可见）
 
-// 独立高层级 window：广告页会抢占 keyWindow，普通 keyWindow present 会弹不出来。
-// 用自建 UIWindow + windowLevel=3000（高于系统 alert），任何页面都能盖住。
-static id MARAlertWindow = nil;
-static id MARAlertRootVC = nil;
-
-// 关键：弹窗消失后必须隐藏 window，否则透明全屏 window 会吞掉所有触摸
-// （v14 的 bug：能弹窗但界面点不动，音乐还在放）。
-static void MARHideAlertWindow(void) {
-    @try {
-        if (!MARAlertWindow) return;
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(
-            MARAlertWindow, @selector(setHidden:), YES);
-        SEL rk = @selector(resignKeyWindow);
-        if ([MARAlertWindow respondsToSelector:rk]) {
-            ((void (*)(id, SEL))objc_msgSend)(MARAlertWindow, rk);
-        }
-    } @catch (__unused NSException *e) { }
-}
-
-static id MARPresentOnOwnWindow(id ac) {
-    @try {
-        Class WC = NSClassFromString(@"UIWindow");
-        Class VC = NSClassFromString(@"UIViewController");
-        Class SC = NSClassFromString(@"UIScreen");
-        if (!WC || !VC || !SC) return nil;
-        if (!MARAlertWindow) {
-            id screen = [SC performSelector:@selector(mainScreen)];
-            CGRect r = ((CGRect (*)(id, SEL))objc_msgSend)(screen, @selector(bounds));
-            id w = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-                [WC alloc], @selector(initWithFrame:), r);
-            ((void (*)(id, SEL, double))objc_msgSend)(w, @selector(setWindowLevel:), 3000.0);
-            // 背景透明，不挡广告画面
-            Class CL = NSClassFromString(@"UIColor");
-            if (CL) {
-                id clear = [CL performSelector:@selector(clearColor)];
-                ((void (*)(id, SEL, id))objc_msgSend)(w, @selector(setBackgroundColor:), clear);
-            }
-            MARAlertWindow = w;
-        }
-        if (!MARAlertRootVC) {
-            id vc = [[VC alloc] init];
-            ((void (*)(id, SEL, id))objc_msgSend)(MARAlertWindow, @selector(setRootViewController:), vc);
-            MARAlertRootVC = vc;
-        }
-        ((void (*)(id, SEL))objc_msgSend)(MARAlertWindow, @selector(makeKeyAndVisible));
-        // 若上一个还在，先收掉
-        id cur = [MARAlertRootVC valueForKey:@"presentedViewController"];
-        if (cur) {
-            ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
-                MARAlertRootVC, @selector(dismissViewControllerAnimated:completion:), NO, nil);
-        }
-        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-            MARAlertRootVC, @selector(presentViewController:animated:completion:), ac, YES, nil);
-        return ac;
-    } @catch (NSException *e) {
-        MARLog(@"[ALERT] own-window exception: %@", e.reason);
-        return nil;
-    }
-}
-
-// 只弹一次，累积式：把整个流程状态拼成一条消息。
+// v18: 去掉所有诊断弹窗与自建 window，只写日志文件。
+// （弹窗会挡广告/吞触摸，用户要求移除；window 相关死代码已删除。）
+// 保留 MARLog 便于日后排查；MARAlertOnce/MARRecordEvent 的调用点全部变成静默。
 static NSInteger MARAlertSeen = 0;
 static void MARAlertMsg(NSString *tag, NSString *detail) {
-    // 用位掩码标记阶段，避免重复弹窗刷屏
-    NSInteger bit = 1 << MARAlertSeen;
     MARAlertSeen++;
-    MARLog(@"[ALERT#%ld %@] %@", (long)MARAlertSeen, tag, detail);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @try {
-            Class AC = NSClassFromString(@"UIAlertController");
-            Class UC = NSClassFromString(@"UIAlertAction");
-            if (!AC || !UC) { MARLog(@"[ALERT] UIKit unavailable"); return; }
-            NSString *title = [NSString stringWithFormat:@"MAR v17 · %ld", (long)bit];
-            NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
-            id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
-                AC, @selector(alertControllerWithTitle:message:preferredStyle:),
-                title, msg, 1);
-            if (!ac) { MARLog(@"[ALERT] ac nil"); return; }
-            // OK handler：点确认时隐藏自建 window，恢复触摸
-            void (^okHandler)(id) = ^(id __unused a) { MARHideAlertWindow(); };
-            id action = ((id (*)(Class, SEL, id, NSInteger, id))objc_msgSend)(
-                UC, @selector(actionWithTitle:style:handler:), @"OK", 0, okHandler);
-            if (action && [ac respondsToSelector:@selector(addAction:)]) {
-                [ac performSelector:@selector(addAction:) withObject:action];
-            }
-            id shown = MARPresentOnOwnWindow(ac);  // 自建 window，不依赖 keyWindow
-            MARLog(@"[ALERT] shown #%ld ownWindow=%d", (long)MARAlertSeen, shown != nil);
-            // 5 秒后自动消失（带 completion 隐藏 window，恢复触摸）
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                @try {
-                    if ([ac respondsToSelector:@selector(isBeingPresented)] &&
-                        !((BOOL (*)(id, SEL))objc_msgSend)(ac, @selector(isBeingPresented))) return;
-                    void (^done)(void) = ^{ MARHideAlertWindow(); };
-                    ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
-                        ac, @selector(dismissViewControllerAnimated:completion:), YES, done);
-                } @catch (__unused NSException *e) { MARHideAlertWindow(); }
-            });
-        } @catch (NSException *e) {
-            MARLog(@"[ALERT] exception: %@", e.reason);
-        }
-    });
+    MARLog(@"[SILENT#%ld %@] %@", (long)MARAlertSeen, tag, detail);
 }
 
 // 按 tag 去重：同一个 hook 只弹一次窗，避免广告倒计时刷屏
@@ -582,30 +487,21 @@ static id hook_game_show(id self, SEL _cmd, id param, NSInteger retain, id title
 // v16: hook videoAdDidLoadSuccess: —— 拿到真实广告对象，存全局供自动关闭用
 static id MARRealAdVideo = nil;
 static void MARAutoCloseRealAd(void);  // 前向声明（定义在下方）
-static BOOL MARLynxDidClose = NO;      // v17 前向声明（定义在下方）
-static void MARLynxTryClose(id vc);    // v17 前向声明
 static void (*orig_game_didLoad)(id, SEL, id) = NULL;
 static void hook_game_didLoad(id self, SEL _cmd, id videoAd) {
     MARRealAdVideo = videoAd;
-    MARLynxDidClose = NO;   // v17: 每个新广告重置关闭标志
     MARAlertOnce(@"AD OBJ LOADED", MARScanAdMethods(videoAd));
     if (orig_game_didLoad) orig_game_didLoad(self, _cmd, videoAd);
-    // v17: 主触发改在 videoBecomeInspired（事件驱动，零延迟）。
-    // 这里只做兜底：读广告真实 maxWatchTime，到点若还没关则强引用调用 close。
-    // 不再用 __weak（v16 根因：6s 后对象释放导致 target=nil）。
+    // 加载成功后延迟触发自动关闭（默认 6s，确保进入可关闭阶段）
     if (MARAutoSkip() && MARModifyEnabled()) {
-        id strongAd = videoAd;   // 强引用兜住，避免释放
-        double mw = 0;
-        SEL mwSel = sel_registerName("maxWatchTime");
-        if ([videoAd respondsToSelector:mwSel]) {
-            mw = ((double (*)(id, SEL))objc_msgSend)(videoAd, mwSel);
-        }
-        double fallback = mw > 0 ? (mw + 1.0) : 16.0;  // 真实时长+1s；读不到则 16s 保守兜底
-        MARLog(@"[V17] maxWatchTime=%.1f fallback=%.1f", mw, fallback);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fallback * NSEC_PER_SEC)),
+        double delay = MARAutoSkipDelay();
+        if (delay <= 0) delay = 2.0;   // v18: 6s -> 2s（按用户要求）
+        __weak id w = videoAd;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                MARLynxTryClose(strongAd);
+                MARRealAdVideo = w;
+                MARAutoCloseRealAd();
             }
         });
     }
@@ -633,54 +529,6 @@ static void MARAutoCloseRealAd(void) {
     }
     MARAlertOnce(@"AUTO16 NO METHOD",
         [NSString stringWithFormat:@"no close method on %@", NSStringFromClass([target class])]);
-}
-
-// ==================== v17: 真实广告类 BDARVLynxViewController 精确关闭 ====================
-// 截图证实：videoAdDidLoadSuccess: 的 videoAd 参数真实类 = BDARVLynxViewController，
-// 它原生有 close / videoBecomeInspired / videoPlayOverWithPosition: / maxWatchTime。
-// v16 失败根因：__weak 导致 6s 后对象释放 + 猜固定秒数。v17 改事件驱动，不用 weak。
-// hook -[BDARVLynxViewController close] (v16@0:8)：确认原生关闭链真的走到
-static void (*orig_lynx_close)(id, SEL) = NULL;
-static void hook_lynx_close(id self, SEL _cmd) {
-    MARAlertOnce(@"V17 NATIVE CLOSE", @"-[BDARVLynxViewController close] reached");
-    MARLog(@"[V17] native close reached on %@", NSStringFromClass([self class]));
-    MARLynxDidClose = YES;
-    if (orig_lynx_close) orig_lynx_close(self, _cmd);
-}
-
-// 主动调一次真实 close（带防重入；调用前置位，避免 hook_lynx_close 递归触发）
-static void MARLynxTryClose(id vc) {
-    if (!vc || MARLynxDidClose) return;
-    if (!MARAutoSkip() || !MARModifyEnabled()) return;
-    SEL c = sel_registerName("close");
-    if (![vc respondsToSelector:c]) {
-        MARAlertOnce(@"V17 NO CLOSE", @"BDARVLynxViewController has no -close selector");
-        return;
-    }
-    MARLynxDidClose = YES;
-    MARAlertOnce(@"V17 CLOSE FIRED", @"call -[BDARVLynxViewController close] now");
-    MARLog(@"[V17] fire -[BDARVLynxViewController close]");
-    @try {
-        ((void (*)(id, SEL))objc_msgSend)(vc, c);
-    } @catch (__unused NSException *e) { }
-}
-
-// hook -[BDARVLynxViewController videoBecomeInspired] (v16@0:8)
-// = 激励达成（可领奖、可关闭）→ 立即调原生 close，零延迟
-static void (*orig_lynx_inspired)(id, SEL) = NULL;
-static void hook_lynx_inspired(id self, SEL _cmd) {
-    MARAlertOnce(@"V17 INSPIRED", @"videoBecomeInspired hit -> close now");
-    MARLog(@"[V17] videoBecomeInspired hit on %@", NSStringFromClass([self class]));
-    if (orig_lynx_inspired) orig_lynx_inspired(self, _cmd);
-    MARLynxTryClose(self);
-}
-
-// hook -[BDARVLynxViewController videoPlayOverWithPosition:] (v24@0:8q16)：视频播完兜底
-static void (*orig_lynx_playover)(id, SEL, long long) = NULL;
-static void hook_lynx_playover(id self, SEL _cmd, long long pos) {
-    MARLog(@"[V17] videoPlayOver pos=%lld on %@", pos, NSStringFromClass([self class]));
-    if (orig_lynx_playover) orig_lynx_playover(self, _cmd, pos);
-    MARLynxTryClose(self);
 }
 
 static void (*orig_open_close)(id, SEL, id, id) = NULL;
@@ -1141,14 +989,6 @@ static MARRule kRules[] = {
      (void *)hook_game_show, (void **)&orig_game_show},
     {"BDPGameVideoAdvertisementImplHg", "videoAdDidLoadSuccess:",
      (void *)hook_game_didLoad, (void **)&orig_game_didLoad},
-
-    // ===== v17: 真实广告类 BDARVLynxViewController 精确关闭（截图证实）=====
-    {"BDARVLynxViewController", "videoBecomeInspired",
-     (void *)hook_lynx_inspired, (void **)&orig_lynx_inspired},
-    {"BDARVLynxViewController", "videoPlayOverWithPosition:",
-     (void *)hook_lynx_playover, (void **)&orig_lynx_playover},
-    {"BDARVLynxViewController", "close",
-     (void *)hook_lynx_close, (void **)&orig_lynx_close},
     {"BDPGameVideoAdvertisementImplHg", "_onStateAdClosedWithAdUnitID:count:",
      (void *)hook_closed2, (void **)&orig_closed2},
     {"BDPAppVideoAdvertisementImpl", "videoAd:didClickCloseWithInfo:",
@@ -1209,44 +1049,17 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v17 (Qishui only + BDARVLynxViewController videoBecomeInspired -> close) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v18 (Qishui only + 2s close + no popups) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
         MARInstallHooks();
-        // v14 启动回放：把上次广告期间记录的事件弹出来（广告页弹窗失败时的兜底通道）
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            @autoreleasepool {
-                @try {
-                    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-                    NSArray *ev = [ud objectForKey:@"MAREvents"];
-                    if (ev.count > 0) {
-                        MARAlertMsg(@"LAST SESSION EVENTS",
-                            [ev componentsJoinedByString:@"\n"]);
-                        [ud removeObjectForKey:@"MAREvents"];
-                        [ud synchronize];
-                    }
-                } @catch (__unused NSException *e) { }
-            }
-        });
-        // 启动弹窗 #1：证明 dylib 真的被加载了（不需要通知权限）
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            @autoreleasepool {
-                MARAlertMsg(@"DYLIB LOADED",
-                    [NSString stringWithFormat:@"tweak in memory. hooks now=%d/%d. Open a mini-game ad to test.",
-                     MARInstallCount, MARRuleCount]);
-            }
-        });
+        // v18: 去掉所有启动弹窗与回放（用户要求无弹窗），仅保留延迟重装确保 hook 装上
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 MARInstallHooks();
                 MARLog(@"[STATUS] installed=%d/%d", MARInstallCount, MARRuleCount);
-                MARAlertMsg(@"HOOKS INSTALLED",
-                    [NSString stringWithFormat:@"installed %d/%d hooks. Play an ad: look for 'AD VC FOUND' popup = real ad class detected.",
-                     MARInstallCount, MARRuleCount]);
             }
         });
     }
