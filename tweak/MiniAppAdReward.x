@@ -1,4 +1,12 @@
-// MiniAppAdReward v12 — 汽水专用：v11 弹窗自检 + 命中弹窗 + 倒计时归零触发
+// MiniAppAdReward v13 — 汽水专用：v12 + 全局 VC 探测真实广告类 + 真实按钮模拟点击
+//
+// v13（2026-12-06）：用户实测 v12 16/16 hook 装上、广告过程 0 命中 → 广告
+//   不走 BDARewardedVideoAdController。改为 hook UIViewController viewDidAppear:，
+//   广告页出现时扫描真实类并弹窗报类名，动态给真实类挂关闭/领奖 hook，
+//   倒计时归零时发真实按钮事件（becomeEffective + close / showAlert + confirmClose:），
+//   领奖走原生链，不伪造 sendVerifiedReward、不坐标点击、不自动关注。
+//
+// v12 旧注释：
 //
 // v12（2026-12-06）：截图证实 v11 已 dylib 加载 + 14/14 hook 装上，但 hook 命中时
 //   只写角标没弹窗 → 测不出命中。v12：所有关键 hook 命中弹窗（去重+2s自动消失，
@@ -139,7 +147,7 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             if (!root || ![root respondsToSelector:@selector(presentViewController:animated:completion:)]) {
                 MARLog(@"[ALERT] no rootVC"); return;
             }
-            NSString *title = [NSString stringWithFormat:@"MAR v12 · %ld", (long)bit];
+            NSString *title = [NSString stringWithFormat:@"MAR v13 · %ld", (long)bit];
             NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
             id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
                 AC, @selector(alertControllerWithTitle:message:preferredStyle:),
@@ -740,6 +748,154 @@ static id hook_vc_callback(id self, SEL _cmd) {
     return r;
 }
 
+#pragma mark - v13 全局 VC 探测：找出真机上真正的广告控制器类
+
+// 用户实测：16/16 hook 全装上，广告过程一个 hook 都不命中 → 广告走的
+// 不是 BDARewardedVideoAdController。v13 改为 hook UIViewController 基类，
+// 广告页一出现就扫描它实现的方法，命中广告特征的弹窗报真实类名，
+// 并动态把关闭/领奖 hook 装到这个真实类上。
+static void (*orig_ui_viewDidAppear)(id, SEL, BOOL) = NULL;
+static NSMutableSet *MARProbedClasses = nil;
+static int MARAdVCHooks = 0;
+
+// 判断一个 VC 是不是激励视频广告页：实现了这几个方法里的多个
+static BOOL MARIsAdController(id vc) {
+    NSArray *feat = @[@"closeBtnClick:", @"confirmClose:", @"showAlert",
+                      @"getCallBackInfo", @"startCountdownIfNeeded",
+                      @"continueCountDownText", @"isEffective", @"becomeEffective",
+                      @"leftTime", @"setLeftTime:", @"videoAd:didClickCloseWithInfo:"];
+    int hit = 0;
+    for (NSString *s in feat) {
+        if ([vc respondsToSelector:sel_registerName(s.UTF8String)]) hit++;
+    }
+    return hit >= 3;
+}
+
+// 动态给真实广告类装 hook（复用现有 hook 函数 + 独立 orig 槽）
+static void (*dyn_close)(id, SEL) = NULL;
+static void (*dyn_closeBtn)(id, SEL, id) = NULL;
+static void (*dyn_showAlert)(id, SEL) = NULL;
+static void (*dyn_confirm)(id, SEL, id) = NULL;
+static id (*dyn_callback)(id, SEL) = NULL;
+static void (*dyn_countdown)(id, SEL) = NULL;
+static void (*dyn_setLeft)(id, SEL, NSInteger) = NULL;
+
+static void dyn_hook_close(id self, SEL _cmd) {
+    MARLog(@"[DYN] -[%@ close]", NSStringFromClass([self class]));
+    MARAlertOnce(@"DYN CLOSE HIT", [NSString stringWithFormat:@"-[%@ close]", NSStringFromClass([self class])]);
+    if (dyn_close) dyn_close(self, _cmd);
+}
+static void dyn_hook_closeBtn(id self, SEL _cmd, id sender) {
+    MARLog(@"[DYN] -[%@ closeBtnClick:]", NSStringFromClass([self class]));
+    MARAlertOnce(@"DYN CLOSE BTN", [NSString stringWithFormat:@"-[%@ closeBtnClick:]", NSStringFromClass([self class])]);
+    if (dyn_closeBtn) dyn_closeBtn(self, _cmd, sender);
+    // 真人按钮事件级自动关：倒计时归零后自动发一次 closeBtnClick + confirm
+    if (MARAutoSkip() && MARModifyEnabled()) {
+        __weak id w = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                id vc = w; if (!vc) return;
+                NSInteger lt = -1;
+                SEL gl = sel_registerName("leftTime");
+                if ([vc respondsToSelector:gl]) lt = ((NSInteger (*)(id, SEL))objc_msgSend)(vc, gl);
+                if (lt <= 0) {
+                    SEL be = sel_registerName("becomeEffective");
+                    if ([vc respondsToSelector:be]) ((void (*)(id, SEL))objc_msgSend)(vc, be);
+                    SEL cf = sel_registerName("confirmClose:");
+                    if ([vc respondsToSelector:cf]) ((void (*)(id, SEL, id))objc_msgSend)(vc, cf, nil);
+                    MARLog(@"[DYN] auto confirmClose sent (leftTime=%ld)", (long)lt);
+                }
+            }
+        });
+    }
+}
+static void dyn_hook_showAlert(id self, SEL _cmd) {
+    MARLog(@"[DYN] -[%@ showAlert]", NSStringFromClass([self class]));
+    MARAlertOnce(@"DYN SHOW ALERT", [NSString stringWithFormat:@"-[%@ showAlert]", NSStringFromClass([self class])]);
+    if (dyn_showAlert) dyn_showAlert(self, _cmd);
+    if (MARAutoSkip() && MARModifyEnabled()) {
+        __weak id w = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                id vc = w; if (!vc) return;
+                SEL cf = sel_registerName("confirmClose:");
+                if ([vc respondsToSelector:cf]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(vc, cf, nil);
+                    MARLog(@"[DYN] auto confirmClose after showAlert");
+                    MARAlertOnce(@"DYN AUTO CONFIRM", @"auto confirmClose: sent after alert");
+                }
+            }
+        });
+    }
+}
+static void dyn_hook_confirm(id self, SEL _cmd, id sender) {
+    MARLog(@"[DYN] -[%@ confirmClose:]", NSStringFromClass([self class]));
+    MARAlertOnce(@"DYN CONFIRM HIT", [NSString stringWithFormat:@"-[%@ confirmClose:]", NSStringFromClass([self class])]);
+    if (dyn_confirm) dyn_confirm(self, _cmd, sender);
+}
+static id dyn_hook_callback(id self, SEL _cmd) {
+    id r = dyn_callback ? dyn_callback(self, _cmd) : nil;
+    MARLog(@"[DYN] -[%@ getCallBackInfo] -> %@", NSStringFromClass([self class]), MARDescribe(r));
+    MARAlertOnce(@"DYN REWARD CB", [NSString stringWithFormat:@"-[%@ getCallBackInfo]", NSStringFromClass([self class])]);
+    return r;
+}
+static void dyn_hook_countdown(id self, SEL _cmd) {
+    MARLog(@"[DYN] -[%@ startCountdownIfNeeded]", NSStringFromClass([self class]));
+    MARAlertOnce(@"DYN COUNTDOWN", [NSString stringWithFormat:@"-[%@ startCountdownIfNeeded]", NSStringFromClass([self class])]);
+    if (dyn_countdown) dyn_countdown(self, _cmd);
+}
+static void dyn_hook_setLeft(id self, SEL _cmd, NSInteger lt) {
+    if (dyn_setLeft) dyn_setLeft(self, _cmd, lt);
+    if (lt <= 0 && MARAutoSkip() && MARModifyEnabled()) {
+        // 倒计时归零＝真正可关闭，发真实按钮事件链
+        SEL be = sel_registerName("becomeEffective");
+        if ([self respondsToSelector:be]) ((void (*)(id, SEL))objc_msgSend)(self, be);
+        SEL cl = sel_registerName("close");
+        if ([self respondsToSelector:cl]) ((void (*)(id, SEL))objc_msgSend)(self, cl);
+        MARAlertOnce(@"DYN ZERO CLOSE", [NSString stringWithFormat:@"-[%@ setLeftTime:0] -> close", NSStringFromClass([self class])]);
+    }
+}
+
+static void MARProbeAndHook(id vc) {
+    Class c = [vc class];
+    NSString *cn = NSStringFromClass(c);
+    if (!MARProbedClasses) MARProbedClasses = [NSMutableSet set];
+    @synchronized (MARProbedClasses) {
+        if ([MARProbedClasses containsObject:cn]) return;
+        [MARProbedClasses addObject:cn];
+    }
+    if (!MARIsAdController(vc)) {
+        MARLog(@"[PROBE] %@ not ad VC", cn);
+        return;
+    }
+    MARLog(@"[PROBE] *** AD CONTROLLER FOUND: %@ ***", cn);
+    MARAlertOnce(@"AD VC FOUND", [NSString stringWithFormat:@"REAL class = %@\n(将模拟真实按钮关闭，领奖走原生)", cn]);
+
+    // 动态挂钩：先检查方法是否存在（用 respondsToSelector 避免 class_getInstanceMethod 拿父类）
+    #define DYNHOOK(SELNAME, HOOKFN, ORIGVAR, TYPE) do { \
+        SEL s = sel_registerName(SELNAME); \
+        Method m = class_getInstanceMethod(c, s); \
+        if (m) { ORIGVAR = (TYPE)method_setImplementation(m, (IMP)HOOKFN); MARAdVCHooks++; \
+                 MARLog(@"[PROBE] dyn hook -[%@ %@]", cn, SELNAME); } \
+    } while(0)
+    DYNHOOK("close", dyn_hook_close, dyn_close, void(*)(id,SEL));
+    DYNHOOK("closeBtnClick:", dyn_hook_closeBtn, dyn_closeBtn, void(*)(id,SEL,id));
+    DYNHOOK("showAlert", dyn_hook_showAlert, dyn_showAlert, void(*)(id,SEL));
+    DYNHOOK("confirmClose:", dyn_hook_confirm, dyn_confirm, void(*)(id,SEL,id));
+    DYNHOOK("getCallBackInfo", dyn_hook_callback, dyn_callback, id(*)(id,SEL));
+    DYNHOOK("startCountdownIfNeeded", dyn_hook_countdown, dyn_countdown, void(*)(id,SEL));
+    DYNHOOK("setLeftTime:", dyn_hook_setLeft, dyn_setLeft, void(*)(id,SEL,NSInteger));
+    #undef DYNHOOK
+}
+
+// hook UIViewController(viewDidAppear:) —— 所有页面都会走，广告页出现即探测
+static void hook_ui_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_ui_viewDidAppear) orig_ui_viewDidAppear(self, _cmd, animated);
+    @try { MARProbeAndHook(self); } @catch (__unused NSException *e) { }
+}
+
 #pragma mark - 安装
 
 typedef struct {
@@ -785,6 +941,10 @@ static MARRule kRules[] = {
      (void *)hook_vc_closeBtn, (void **)&orig_vc_closeBtn},
     {"BDARewardedVideoAdController", "getCallBackInfo",
      (void *)hook_vc_callback, (void **)&orig_vc_callback},
+
+    // ===== v13: 全局 VC 探测（UIViewController 基类，找到真实广告类）=====
+    {"UIViewController", "viewDidAppear:",
+     (void *)hook_ui_viewDidAppear, (void **)&orig_ui_viewDidAppear},
 };
 
 static const int MARRuleCount = sizeof(kRules) / sizeof(kRules[0]);
@@ -809,7 +969,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v12 (Qishui only + hit popups + countdown-zero) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v13 (Qishui only + global VC probe + real-button click) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
@@ -829,7 +989,7 @@ __attribute__((constructor)) static void MARInit(void) {
                 MARInstallHooks();
                 MARLog(@"[STATUS] installed=%d/%d", MARInstallCount, MARRuleCount);
                 MARAlertMsg(@"HOOKS INSTALLED",
-                    [NSString stringWithFormat:@"installed %d/%d hooks. If ad still manual, the ad VC is a DIFFERENT class.",
+                    [NSString stringWithFormat:@"installed %d/%d hooks. Play an ad: look for 'AD VC FOUND' popup = real ad class detected.",
                      MARInstallCount, MARRuleCount]);
             }
         });
