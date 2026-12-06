@@ -45,13 +45,32 @@
 
 #pragma mark - 日志
 
-static NSString *MARLogPath(void) {
-    static NSString *p;
+static NSArray *MARLogPaths(void) {
+    static NSArray *arr;
     static dispatch_once_t o;
     dispatch_once(&o, ^{
-        p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/MiniAppAdReward_log.txt"];
+        NSString *home = NSHomeDirectory();
+        arr = @[
+            [home stringByAppendingPathComponent:@"Documents/MiniAppAdReward_log.txt"],
+            [home stringByAppendingPathComponent:@"Library/Caches/MiniAppAdReward_log.txt"],
+        ];
     });
-    return p;
+    return arr;
+}
+
+static void MARAppendLine(NSString *path, NSString *line) {
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) {
+            [line writeToFile:path atomically:NO
+                     encoding:NSUTF8StringEncoding error:NULL];
+        } else {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            [fh seekToEndOfFile];
+            [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+        }
+    } @catch (__unused NSException *e) { }
 }
 
 static void MARLog(NSString *fmt, ...) {
@@ -61,18 +80,7 @@ static void MARLog(NSString *fmt, ...) {
     va_end(ap);
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
     NSLog(@"[MAR] %@", msg);
-    @try {
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:MARLogPath()]) {
-            [line writeToFile:MARLogPath() atomically:NO
-                     encoding:NSUTF8StringEncoding error:NULL];
-        } else {
-            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:MARLogPath()];
-            [fh seekToEndOfFile];
-            [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh closeFile];
-        }
-    } @catch (__unused NSException *e) { }
+    for (NSString *path in MARLogPaths()) MARAppendLine(path, line);
 }
 
 #pragma mark - 开关
@@ -508,6 +516,21 @@ static void hook_vc_showAlert(id self, SEL _cmd) {
     });
 }
 
+// v8 诊断：close 是 closeBtnClick/confirmClose 最终都走的方法，打印真实命中
+static void (*orig_vc_close)(id, SEL) = NULL;
+static void hook_vc_close(id self, SEL _cmd) {
+    MARLog(@"[AUTO] -[%@ close] (native close chain reached)", NSStringFromClass([self class]));
+    if (orig_vc_close) orig_vc_close(self, _cmd);
+}
+
+// v8 诊断：getCallBackInfo 命中说明控制器走到回调构造阶段
+static id (*orig_vc_callback)(id, SEL) = NULL;
+static id hook_vc_callback(id self, SEL _cmd) {
+    id r = orig_vc_callback ? orig_vc_callback(self, _cmd) : nil;
+    MARLog(@"[AUTO] -[%@ getCallBackInfo] -> %@", NSStringFromClass([self class]), MARDescribe(r));
+    return r;
+}
+
 #pragma mark - 安装
 
 typedef struct {
@@ -557,6 +580,10 @@ static MARRule kRules[] = {
      (void *)hook_vc_viewDidAppear, (void **)&orig_vc_viewDidAppear},
     {"BDARewardedVideoAdController", "showAlert",
      (void *)hook_vc_showAlert, (void **)&orig_vc_showAlert},
+    {"BDARewardedVideoAdController", "close",
+     (void *)hook_vc_close, (void **)&orig_vc_close},
+    {"BDARewardedVideoAdController", "getCallBackInfo",
+     (void *)hook_vc_callback, (void **)&orig_vc_callback},
 };
 
 static const int MARRuleCount = sizeof(kRules) / sizeof(kRules[0]);
@@ -580,9 +607,10 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v7 loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v8 loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
+        MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
         MARInstallHooks();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
