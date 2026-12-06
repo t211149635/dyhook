@@ -1,4 +1,11 @@
-// MiniAppAdReward v10 — 汽水专用：v9 逻辑 + 角标自检（免导日志定位断点）
+// MiniAppAdReward v12 — 汽水专用：v11 弹窗自检 + 命中弹窗 + 倒计时归零触发
+//
+// v12（2026-12-06）：截图证实 v11 已 dylib 加载 + 14/14 hook 装上，但 hook 命中时
+//   只写角标没弹窗 → 测不出命中。v12：所有关键 hook 命中弹窗（去重+2s自动消失，
+//   不挡广告），新增 continueCountDownText / setLeftTime: hook —— 倒计时归零才是
+//   真正可关闭时机（startCountdownIfNeeded 是开始，那会儿 close 被内部状态拦）。
+// v11：角标方案作废（需通知授权），改 UIAlert 弹窗自检。
+// 以下为 v10 旧注释（角标，已废弃）：
 //
 // v10 角标含义（测试广告后按 Home 看汽水 App 图标角标数字）：
 //   0        = dylib 根本没加载（注入/重签问题）
@@ -132,7 +139,7 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             if (!root || ![root respondsToSelector:@selector(presentViewController:animated:completion:)]) {
                 MARLog(@"[ALERT] no rootVC"); return;
             }
-            NSString *title = [NSString stringWithFormat:@"MAR v11 · %ld", (long)bit];
+            NSString *title = [NSString stringWithFormat:@"MAR v12 · %ld", (long)bit];
             NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
             id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
                 AC, @selector(alertControllerWithTitle:message:preferredStyle:),
@@ -147,10 +154,32 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
                 root, @selector(presentViewController:animated:completion:), ac, YES, nil);
             MARLog(@"[ALERT] shown #%ld", (long)MARAlertSeen);
+            // 2 秒后自动消失，不挡广告操作
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try {
+                    if ([ac respondsToSelector:@selector(isBeingPresented)] &&
+                        !((BOOL (*)(id, SEL))objc_msgSend)(ac, @selector(isBeingPresented))) return;
+                    ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+                        ac, @selector(dismissViewControllerAnimated:completion:), YES, nil);
+                } @catch (__unused NSException *e) { }
+            });
         } @catch (NSException *e) {
             MARLog(@"[ALERT] exception: %@", e.reason);
         }
     });
+}
+
+// 按 tag 去重：同一个 hook 只弹一次窗，避免广告倒计时刷屏
+static NSMutableSet *MARAlertOnceSet = nil;
+static void MARAlertOnce(NSString *tag, NSString *detail) {
+    static dispatch_once_t o;
+    dispatch_once(&o, ^{ MARAlertOnceSet = [NSMutableSet set]; });
+    @synchronized (MARAlertOnceSet) {
+        if ([MARAlertOnceSet containsObject:tag]) return;
+        [MARAlertOnceSet addObject:tag];
+    }
+    MARAlertMsg(tag, detail);
 }
 
 #pragma mark - 开关
@@ -374,6 +403,9 @@ static void MARGrantViaApp(id self, id videoAd, id passInfo) {
 static void MARHandleClose(id self, SEL _cmd, id videoAd, id info, const char *tag) {
     MARLog(@"[HIT] -[%@ %s]", NSStringFromClass([self class]), tag);
     MARBadge(60);
+    MARAlertOnce(@"AD CLOSE CALLBACK",
+        [NSString stringWithFormat:@"-[%@ %s] (关闭领奖回调命中)",
+         NSStringFromClass([self class]), tag]);
     if (MARVerbose()) {
         MARLog(@"  videoAd=%@", MARDescribe(videoAd));
         MARLog(@"  info=%@", MARDescribe(info));
@@ -542,6 +574,8 @@ static void MARAutoGrantAndClose(id vc) {
 
     MARLog(@"[AUTO] grant+close on %@", NSStringFromClass([vc class]));
     MARBadge(40);
+    MARAlertOnce(@"AUTO FIRED",
+        [NSString stringWithFormat:@"grant+close on %@", NSStringFromClass([vc class])]);
 
     // 1) 强制标记为已有效观看（本来要播完才 isEffective=YES）
     SEL isEff = sel_registerName("isEffective");
@@ -573,6 +607,9 @@ static void hook_vc_countdown(id self, SEL _cmd) {
     MARLog(@"[AUTO] -[%@ startCountdownIfNeeded] -> immediate grant+close",
            NSStringFromClass([self class]));
     MARBadge(30);
+    MARAlertOnce(@"COUNTDOWN HIT",
+        [NSString stringWithFormat:@"-[%@ startCountdownIfNeeded] (ad可关闭阶段)",
+         NSStringFromClass([self class])]);
     if (orig_vc_countdown) orig_vc_countdown(self, _cmd);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
     __weak id weakSelf = self;
@@ -608,6 +645,9 @@ static void hook_vc_viewDidAppear(id self, SEL _cmd, BOOL animated) {
 static void (*orig_vc_showAlert)(id, SEL) = NULL;
 static void hook_vc_showAlert(id self, SEL _cmd) {
     MARLog(@"[AUTO] -[%@ showAlert]", NSStringFromClass([self class]));
+    MARAlertOnce(@"SHOW ALERT HIT",
+        [NSString stringWithFormat:@"-[%@ showAlert] (确认框弹出)",
+         NSStringFromClass([self class])]);
     if (orig_vc_showAlert) orig_vc_showAlert(self, _cmd);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
     __weak id weakSelf = self;
@@ -627,6 +667,9 @@ static void (*orig_vc_closeBtn)(id, SEL, id) = NULL;
 static void hook_vc_closeBtn(id self, SEL _cmd, id sender) {
     MARLog(@"[AUTO] -[%@ closeBtnClick:] (button tapped)", NSStringFromClass([self class]));
     MARBadge(70);
+    MARAlertOnce(@"CLOSE BTN TAPPED",
+        [NSString stringWithFormat:@"-[%@ closeBtnClick:] (手动点了右上角)",
+         NSStringFromClass([self class])]);
     if (orig_vc_closeBtn) orig_vc_closeBtn(self, _cmd, sender);
 }
 
@@ -635,7 +678,47 @@ static void (*orig_vc_close)(id, SEL) = NULL;
 static void hook_vc_close(id self, SEL _cmd) {
     MARLog(@"[AUTO] -[%@ close] (native close chain reached)", NSStringFromClass([self class]));
     MARBadge(50);
+    MARAlertOnce(@"NATIVE CLOSE HIT",
+        [NSString stringWithFormat:@"-[%@ close] (广告真的在关)",
+         NSStringFromClass([self class])]);
     if (orig_vc_close) orig_vc_close(self, _cmd);
+}
+
+// v12 关键：continueCountDownText 是「14秒后可领奖励」倒计时的真实 tick。
+// startCountdownIfNeeded 只在开始调一次，那会儿广告还没到可关闭阶段，
+// 直接 close 会被 closeBtnClick: 内部的 cbnz 状态检查拦掉 —— 这就是 v6~v11
+// 一直「要手动关」的根因。真正可关闭时机是 leftTime 归零。
+static void (*orig_vc_countTick)(id, SEL) = NULL;
+static void hook_vc_countTick(id self, SEL _cmd) {
+    if (orig_vc_countTick) orig_vc_countTick(self, _cmd);
+    MARAlertOnce(@"COUNTDOWN TICK HIT",
+        [NSString stringWithFormat:@"-[%@ continueCountDownText] (倒计时在走)",
+         NSStringFromClass([self class])]);
+    if (!MARAutoSkip() || !MARModifyEnabled()) return;
+    // 读 leftTime，归零即到达可关闭阶段
+    NSInteger lt = -1;
+    SEL gl = sel_registerName("leftTime");
+    if ([self respondsToSelector:gl]) {
+        lt = ((NSInteger (*)(id, SEL))objc_msgSend)(self, gl);
+    }
+    MARLog(@"[AUTO] continueCountDownText leftTime=%ld", (long)lt);
+    if (lt <= 0) {
+        MARLog(@"[AUTO] leftTime reached 0 -> grant+close NOW");
+        MARAutoGrantAndClose(self);
+    }
+}
+
+// v12: setLeftTime: 直接拦截剩余时间赋值，归零瞬间触发（最准的时机）
+static void (*orig_vc_setLeft)(id, SEL, NSInteger) = NULL;
+static void hook_vc_setLeft(id self, SEL _cmd, NSInteger lt) {
+    MARAlertOnce(@"SET LEFT TIME HIT",
+        [NSString stringWithFormat:@"-[%@ setLeftTime:%ld]",
+         NSStringFromClass([self class]), (long)lt]);
+    if (orig_vc_setLeft) orig_vc_setLeft(self, _cmd, lt);
+    if (lt <= 0 && MARAutoSkip() && MARModifyEnabled()) {
+        MARLog(@"[AUTO] setLeftTime:%ld -> grant+close NOW", (long)lt);
+        MARAutoGrantAndClose(self);
+    }
 }
 
 // v9: getCallBackInfo 构造回传给小游戏的奖励字典 —— 改这里最直接影响领奖结果
@@ -643,6 +726,9 @@ static id (*orig_vc_callback)(id, SEL) = NULL;
 static id hook_vc_callback(id self, SEL _cmd) {
     id r = orig_vc_callback ? orig_vc_callback(self, _cmd) : nil;
     MARLog(@"[AUTO] -[%@ getCallBackInfo] raw -> %@", NSStringFromClass([self class]), MARDescribe(r));
+    MARAlertOnce(@"REWARD CALLBACK HIT",
+        [NSString stringWithFormat:@"-[%@ getCallBackInfo] (发奖回传)",
+         NSStringFromClass([self class])]);
     if (MARModifyEnabled() && MARAutoSkip() && r) {
         NSMutableDictionary *m = MARMutateInfo(r);
         if (m) {
@@ -685,6 +771,10 @@ static MARRule kRules[] = {
     // ===== v7 自动跳过（汽水 21.9.0：倒计时开始 → 点关闭 → 确认）=====
     {"BDARewardedVideoAdController", "startCountdownIfNeeded",
      (void *)hook_vc_countdown, (void **)&orig_vc_countdown},
+    {"BDARewardedVideoAdController", "continueCountDownText",
+     (void *)hook_vc_countTick, (void **)&orig_vc_countTick},
+    {"BDARewardedVideoAdController", "setLeftTime:",
+     (void *)hook_vc_setLeft, (void **)&orig_vc_setLeft},
     {"BDARewardedVideoAdController", "viewDidAppear:",
      (void *)hook_vc_viewDidAppear, (void **)&orig_vc_viewDidAppear},
     {"BDARewardedVideoAdController", "showAlert",
@@ -719,7 +809,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v11 (Qishui only + popup diag) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v12 (Qishui only + hit popups + countdown-zero) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
