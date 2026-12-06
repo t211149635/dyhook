@@ -1,4 +1,15 @@
-// MiniAppAdReward v9 — 汽水音乐专用：倒计时开始即「直接返回领取奖励」
+// MiniAppAdReward v10 — 汽水专用：v9 逻辑 + 角标自检（免导日志定位断点）
+//
+// v10 角标含义（测试广告后按 Home 看汽水 App 图标角标数字）：
+//   0        = dylib 根本没加载（注入/重签问题）
+//   10       = dylib 活着，但一个 hook 都没装上
+//   10~10+N  = 装上了 N 个 hook（正常约 13）
+//   30       = startCountdownIfNeeded 触发（自动链启动）
+//   40       = becomeEffective + close 调用了
+//   50       = 原生 close 命中
+//   60       = videoAd:didClickCloseWithInfo: 领奖回调命中
+//   70       = 用户手动点了 closeBtnClick:（说明广告走别的控制器）
+// 角标会随流程递增，取最大值，一次定位断点。
 //
 // v9 变更（2026-12-06）：
 //   用户要求：只做汽水音乐；不再延迟，倒计时开始、广告进入可关闭阶段后立即领奖。
@@ -124,6 +135,29 @@ static BOOL MARAutoSkip(void) {
 static double MARAutoSkipDelay(void) {
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARAutoSkipDelay"];
     return v ? v.doubleValue : 0.0; // v9: 倒计时开始即关（默认 0 延迟）
+}
+
+#pragma mark - v10 角标自检（只增不减，免导日志）
+
+static NSInteger MARBadgeMax = 0;
+static void MARBadge(NSInteger n) {
+    if (n <= MARBadgeMax) return;   // 只增不减
+    MARBadgeMax = n;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            Class AC = NSClassFromString(@"UIApplication");
+            id app = [AC performSelector:@selector(sharedApplication)];
+            SEL sel = @selector(setApplicationIconBadgeNumber:);
+            if (!app || ![app respondsToSelector:sel]) return;
+            NSMethodSignature *sig = [app methodSignatureForSelector:sel];
+            if (!sig) return;
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            [inv setSelector:sel];
+            NSInteger val = n;
+            [inv setArgument:&val atIndex:2];
+            [inv invokeWithTarget:app];
+        } @catch (__unused NSException *e) { }
+    });
 }
 
 #pragma mark - 对象描述
@@ -292,6 +326,7 @@ static void MARGrantViaApp(id self, id videoAd, id passInfo) {
 
 static void MARHandleClose(id self, SEL _cmd, id videoAd, id info, const char *tag) {
     MARLog(@"[HIT] -[%@ %s]", NSStringFromClass([self class]), tag);
+    MARBadge(60);
     if (MARVerbose()) {
         MARLog(@"  videoAd=%@", MARDescribe(videoAd));
         MARLog(@"  info=%@", MARDescribe(info));
@@ -459,6 +494,7 @@ static void MARAutoGrantAndClose(id vc) {
     objc_setAssociatedObject(vc, &MARAutoClosedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     MARLog(@"[AUTO] grant+close on %@", NSStringFromClass([vc class]));
+    MARBadge(40);
 
     // 1) 强制标记为已有效观看（本来要播完才 isEffective=YES）
     SEL isEff = sel_registerName("isEffective");
@@ -489,6 +525,7 @@ static void (*orig_vc_countdown)(id, SEL) = NULL;
 static void hook_vc_countdown(id self, SEL _cmd) {
     MARLog(@"[AUTO] -[%@ startCountdownIfNeeded] -> immediate grant+close",
            NSStringFromClass([self class]));
+    MARBadge(30);
     if (orig_vc_countdown) orig_vc_countdown(self, _cmd);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
     __weak id weakSelf = self;
@@ -538,10 +575,19 @@ static void hook_vc_showAlert(id self, SEL _cmd) {
     });
 }
 
+// v10 诊断：hook 右上角关闭按钮点击，区分「用户手动关」vs「自动链」
+static void (*orig_vc_closeBtn)(id, SEL, id) = NULL;
+static void hook_vc_closeBtn(id self, SEL _cmd, id sender) {
+    MARLog(@"[AUTO] -[%@ closeBtnClick:] (button tapped)", NSStringFromClass([self class]));
+    MARBadge(70);
+    if (orig_vc_closeBtn) orig_vc_closeBtn(self, _cmd, sender);
+}
+
 // v8 诊断：close 是 closeBtnClick/confirmClose 最终都走的方法，打印真实命中
 static void (*orig_vc_close)(id, SEL) = NULL;
 static void hook_vc_close(id self, SEL _cmd) {
     MARLog(@"[AUTO] -[%@ close] (native close chain reached)", NSStringFromClass([self class]));
+    MARBadge(50);
     if (orig_vc_close) orig_vc_close(self, _cmd);
 }
 
@@ -598,6 +644,8 @@ static MARRule kRules[] = {
      (void *)hook_vc_showAlert, (void **)&orig_vc_showAlert},
     {"BDARewardedVideoAdController", "close",
      (void *)hook_vc_close, (void **)&orig_vc_close},
+    {"BDARewardedVideoAdController", "closeBtnClick:",
+     (void *)hook_vc_closeBtn, (void **)&orig_vc_closeBtn},
     {"BDARewardedVideoAdController", "getCallBackInfo",
      (void *)hook_vc_callback, (void **)&orig_vc_callback},
 };
@@ -617,16 +665,18 @@ static void MARInstallHooks(void) {
         void *prev = (void *)method_setImplementation(m, (IMP)r->hook);
         *(void **)r->orig = prev;
         MARInstallCount++;
+        MARBadge(10 + MARInstallCount);   // 10+N = 装上的 hook 数
         MARLog(@"[INSTALL] -[%s %s] (prev=%p)", r->cls, r->sel, prev);
     }
 }
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v9 (Qishui only) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v10 (Qishui only + badge) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
+        MARBadge(10);   // dylib 活着
         MARInstallHooks();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
