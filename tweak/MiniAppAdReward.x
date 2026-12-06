@@ -1,13 +1,19 @@
-// MiniAppAdReward v6 — 激励视频「自动关闭并领奖」+ v5 双宿主发奖链
+// MiniAppAdReward v7 — 激励视频「自动关闭并领奖」+ v5 双宿主发奖链
 //
-// v6 变更（2026-12-06）：用户要「广告出现后自动关掉并领奖，完全不用手点」。
-//   用 dyld chained-fixup 反汇编确认汽水 BDARewardedVideoAdController 的关闭链：
-//     右上角按钮 closeBtnClick: → showAlert（弹确认框）→ confirmClose:（确认）
-//     → close → 回调 videoAd:didClickCloseWithInfo: → 发奖
-//   v6 自动走这条链（调 App 内部方法，不是模拟屏幕坐标点击）：
-//     - hook viewDidAppear: 延迟后自动调 becomeEffective + confirmClose:nil
-//     - hook showAlert 让弹确认框自动确认（即使用户手动点关闭也不用点第二次）
-//   两个宿主都有 BDARewardedVideoAdController（已核实方法表），同一 dylib 通吃。
+// v7 变更（2026-12-06）：修复 v6 自动跳过不生效。
+//   v6 失败根因（查 all_methods_qishui.txt 方法表证实）：
+//     1) v6 调 isEffective / becomeEffective，但 BDARewardedVideoAdController
+//        根本没有这俩方法（只有 BDARewardedVideoAdBaseController 有
+//        sendRewardWhenBecomeEffective / effectiveInspireTime）→ 两步全跳过；
+//     2) v6 直接调 confirmClose:nil，跳过 closeBtnClick: → showAlert 链；
+//        反汇编 closeBtnClick: 0x1006c6518 内有 cbnz w22 状态检查，
+//        广告未到可关闭阶段时直接返回，所以直接 confirmClose 也无效。
+//   v7 改成走完整原生链：
+//     - hook startCountdownIfNeeded（倒计时开始＝广告可关闭时机，汽水 v16@0:8）
+//       → 到点后自动调 closeBtnClick:nil（等价于点右上角关闭）
+//     - hook showAlert（确认框弹出）→ 自动调 confirmClose:nil（等价于点确认）
+//     - 全程 [AUTO] 日志，确认链是否走通
+//   不调 isEffective / becomeEffective（不存在）；不模拟屏幕坐标点击。
 //   开关：MARAutoSkip=0 关闭自动跳过；MARAutoSkipDelay=秒数（默认 3.0）。
 //
 // v5 变更（2026-12-06）：
@@ -419,78 +425,85 @@ static void hook_reachEffective2(id self, SEL _cmd, id model, NSInteger index) {
     if (orig_reachEffective2) orig_reachEffective2(self, _cmd, model, index);
 }
 
-#pragma mark - v6 自动跳过（调 App 内部方法，非模拟点击）
+#pragma mark - v7 自动跳过（走完整原生链）
 
-// 记录最近出现的激励视频控制器（weak，避免 retain）
-static __weak id MARCurrentRewardVC = nil;
+// 防重复：每个 vc 只自动触发一次关闭
+static char MARAutoClosedKey;
 
-// 走 App 自己的「确认关闭 → 发奖」链：
-//   1) becomeEffective（若尚未有效）
-//   2) confirmClose:nil（内部会 close → videoAd:didClickCloseWithInfo: → 发奖）
-static void MARAutoCloseRewardVideo(id vc) {
+// 第一步：等价于点右上角关闭按钮（closeBtnClick: v24@0:8@16）
+// closeBtnClick: 内部有 cbnz w22 状态检查，必须在 startCountdownIfNeeded
+// （倒计时开始＝广告可关闭）之后调用才有效 —— 这正是 v6 失败的原因。
+static void MARAutoClickClose(id vc) {
     if (!vc) return;
-    MARLog(@"[AUTO] closing reward video on %@", NSStringFromClass([vc class]));
+    if (objc_getAssociatedObject(vc, &MARAutoClosedKey)) return;
+    objc_setAssociatedObject(vc, &MARAutoClosedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    // 先强制有效：让 App 认为用户已看完
-    SEL isEff = sel_registerName("isEffective");
-    BOOL eff = NO;
-    if ([vc respondsToSelector:isEff]) {
-        eff = ((BOOL (*)(id, SEL))objc_msgSend)(vc, isEff);
-    }
-    if (!eff && [vc respondsToSelector:sel_registerName("becomeEffective")]) {
-        MARLog(@"[AUTO]   becomeEffective");
-        ((void (*)(id, SEL))objc_msgSend)(vc, sel_registerName("becomeEffective"));
-    }
-
-    // 确认关闭：走 App 内部 close 链，不是模拟屏幕点击
-    SEL conf = sel_registerName("confirmClose:");
-    if ([vc respondsToSelector:conf]) {
-        MARLog(@"[AUTO]   confirmClose:");
-        ((void (*)(id, SEL, id))objc_msgSend)(vc, conf, nil);
+    MARLog(@"[AUTO] clicking close on %@", NSStringFromClass([vc class]));
+    SEL cb = sel_registerName("closeBtnClick:");
+    if ([vc respondsToSelector:cb]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(vc, cb, nil);
+        MARLog(@"[AUTO]   closeBtnClick: called");
     } else {
-        // 兜底：直接 close
-        SEL cls = sel_registerName("close");
-        if ([vc respondsToSelector:cls]) {
-            MARLog(@"[AUTO]   close (fallback)");
-            ((void (*)(id, SEL))objc_msgSend)(vc, cls);
-        }
+        MARLog(@"[AUTO]   !! no closeBtnClick: on %@", NSStringFromClass([vc class]));
     }
 }
 
-// hook viewDidAppear: 广告页出现 → 延迟后自动关
-static void (*orig_vc_viewDidAppear)(id, SEL, BOOL) = NULL;
-static void hook_vc_viewDidAppear(id self, SEL _cmd, BOOL animated) {
-    if (orig_vc_viewDidAppear) orig_vc_viewDidAppear(self, _cmd, animated);
+// hook startCountdownIfNeeded（v16@0:8）：倒计时开始＝广告进入可关闭阶段
+static void (*orig_vc_countdown)(id, SEL) = NULL;
+static void hook_vc_countdown(id self, SEL _cmd) {
+    MARLog(@"[AUTO] -[%@ startCountdownIfNeeded]", NSStringFromClass([self class]));
+    if (orig_vc_countdown) orig_vc_countdown(self, _cmd);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
-
-    MARCurrentRewardVC = self;
-    MARLog(@"[AUTO] -[%@ viewDidAppear:] animated=%d -> schedule close in %.1fs",
-           NSStringFromClass([self class]), animated, MARAutoSkipDelay());
     __weak id weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(MARAutoSkipDelay() * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
             id vc = weakSelf;
-            if (!vc) { MARLog(@"[AUTO] vc deallocated, skip"); return; }
-            MARAutoCloseRewardVideo(vc);
+            if (vc) MARAutoClickClose(vc);
+            else MARLog(@"[AUTO] vc deallocated at countdown, skip");
         }
     });
 }
 
-// hook showAlert：如果确认弹窗还是弹出来了，自动点「确认关闭」
+// hook viewDidAppear: 兜底（若 startCountdownIfNeeded 不触发，延迟更长）
+static void (*orig_vc_viewDidAppear)(id, SEL, BOOL) = NULL;
+static void hook_vc_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_vc_viewDidAppear) orig_vc_viewDidAppear(self, _cmd, animated);
+    if (!MARAutoSkip() || !MARModifyEnabled()) return;
+    double fallback = MARAutoSkipDelay() + 5.0;
+    MARLog(@"[AUTO] -[%@ viewDidAppear:] animated=%d (fallback in %.1fs)",
+           NSStringFromClass([self class]), animated, fallback);
+    __weak id weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(fallback * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            id vc = weakSelf;
+            if (vc) MARAutoClickClose(vc);
+        }
+    });
+}
+
+// hook showAlert（v16@0:8）：确认框弹出 → 自动点确认（confirmClose: v24@0:8@16）
 static void (*orig_vc_showAlert)(id, SEL) = NULL;
 static void hook_vc_showAlert(id self, SEL _cmd) {
     MARLog(@"[AUTO] -[%@ showAlert]", NSStringFromClass([self class]));
     if (orig_vc_showAlert) orig_vc_showAlert(self, _cmd);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
-    // 弹窗出现后极短延迟自动确认，避免和 viewDidAppear 的定时重复关闭
     __weak id weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
             id vc = weakSelf;
-            if (vc) MARAutoCloseRewardVideo(vc);
+            if (!vc) return;
+            SEL cf = sel_registerName("confirmClose:");
+            if ([vc respondsToSelector:cf]) {
+                MARLog(@"[AUTO]   confirmClose: called");
+                ((void (*)(id, SEL, id))objc_msgSend)(vc, cf, nil);
+            } else {
+                MARLog(@"[AUTO]   !! no confirmClose: on %@", NSStringFromClass([vc class]));
+            }
         }
     });
 }
@@ -537,7 +550,9 @@ static MARRule kRules[] = {
     {"BDUGLuckyADRewardVideoManager", "videoAd:didClickCloseWithInfo:",
      (void *)hook_lucky_close, (void **)&orig_lucky_close},
 
-    // ===== v6 自动跳过（两宿主签名一致：viewDidAppear: v20@0:8B16 / showAlert v16@0:8）=====
+    // ===== v7 自动跳过（汽水 21.9.0：倒计时开始 → 点关闭 → 确认）=====
+    {"BDARewardedVideoAdController", "startCountdownIfNeeded",
+     (void *)hook_vc_countdown, (void **)&orig_vc_countdown},
     {"BDARewardedVideoAdController", "viewDidAppear:",
      (void *)hook_vc_viewDidAppear, (void **)&orig_vc_viewDidAppear},
     {"BDARewardedVideoAdController", "showAlert",
@@ -565,7 +580,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v6 loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v7 loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARInstallHooks();
