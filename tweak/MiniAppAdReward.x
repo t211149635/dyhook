@@ -1,4 +1,12 @@
-// MiniAppAdReward v3 — 抖音极速版小游戏激励视频「提前关闭仍发奖」
+// MiniAppAdReward v4 — 抖音极速版小游戏激励视频「提前关闭仍发奖」
+//
+// v4 变更（2026-12-06）：删掉 v2/v3 那 6 个「入口诊断」hook —— 它们同样挂错类：
+//   BDPBlockEnterService 在 41.3.0 里是纯 KMP 类，ObjC 方法表 0 个方法；
+//   BDPBlockEnterModel 只有 7 个方法，没有 initWithShouldIntercept: / isShouldIntercept / shouldIntercept；
+//   BDPNetworkMonitor 没有 logResponse:。
+//   入口拦截走 KMP `MiniAppLaunchInterceptorService.$shouldInterceptCOROUTINE$0`，
+//   ObjC runtime 够不到，本地无法绕过 —— 不是本 tweak 的职责。
+// v4 只留 6 个经 __objc_methlist 逐一核实存在的广告 hook，注入面更小。
 //
 // v1/v2 失败根因（2026-12-05 用正确的 ObjC small-method-list 解析器证实）：
 //   之前 hook 的类/方法组合在 41.3.0 里根本不存在：
@@ -74,11 +82,6 @@ static BOOL MARVerbose(void) {
 static NSInteger MARRewardMode(void) {
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARRewardMode"];
     return v ? v.integerValue : 2;
-}
-
-static BOOL MAREntryBypass(void) {
-    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MAREntryBypass"];
-    return v ? v.boolValue : NO;
 }
 
 // 关闭回调已经来过 → 之后 session 的 setFinished:NO 才允许被改成 YES
@@ -310,69 +313,6 @@ static void hook_reachEffective2(id self, SEL _cmd, id model, NSInteger index) {
     if (orig_reachEffective2) orig_reachEffective2(self, _cmd, model, index);
 }
 
-#pragma mark - 入口拦截诊断（沿用 v2）
-
-static BOOL MARLooksLikeRiskText(id obj) {
-    if (!obj) return NO;
-    NSString *s = [obj isKindOfClass:[NSString class]] ? (NSString *)obj : MARDescribe(obj);
-    if (!s || s.length > 20000) return NO;
-    for (NSString *k in @[@"risk", @"punish", @"block", @"intercept", @"ban",
-                          @"game/start", @"get_launch_info", @"环境检测", @"风险"]) {
-        if ([s rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
-    }
-    return NO;
-}
-
-static id (*orig_block_init2)(id, SEL, BOOL, id) = NULL;
-static id hook_block_init2(id self, SEL _cmd, BOOL intercept, id reason) {
-    MARLog(@"[ENTRY] initWithShouldIntercept:reason: intercept=%d reason=%@", intercept, MARDescribe(reason));
-    BOOL pass = (MAREntryBypass() && intercept) ? NO : intercept;
-    id ret = orig_block_init2 ? orig_block_init2(self, _cmd, pass, reason) : nil;
-    return ret;
-}
-
-static id (*orig_block_init3)(id, SEL, BOOL, id, BOOL) = NULL;
-static id hook_block_init3(id self, SEL _cmd, BOOL intercept, id reason, BOOL report) {
-    MARLog(@"[ENTRY] initWithShouldIntercept:reason:shouldReport: intercept=%d reason=%@ report=%d",
-           intercept, MARDescribe(reason), report);
-    BOOL pass = (MAREntryBypass() && intercept) ? NO : intercept;
-    id ret = orig_block_init3 ? orig_block_init3(self, _cmd, pass, reason, report) : nil;
-    return ret;
-}
-
-static BOOL (*orig_isShouldIntercept)(id, SEL) = NULL;
-static BOOL hook_isShouldIntercept(id self, SEL _cmd) {
-    BOOL r = orig_isShouldIntercept ? orig_isShouldIntercept(self, _cmd) : NO;
-    MARLog(@"[ENTRY] -[%@ isShouldIntercept] -> %d", NSStringFromClass([self class]), r);
-    return MAREntryBypass() ? NO : r;
-}
-
-static BOOL (*orig_shouldIntercept)(id, SEL) = NULL;
-static BOOL hook_shouldIntercept(id self, SEL _cmd) {
-    BOOL r = orig_shouldIntercept ? orig_shouldIntercept(self, _cmd) : NO;
-    MARLog(@"[ENTRY] -[%@ shouldIntercept] -> %d", NSStringFromClass([self class]), r);
-    return MAREntryBypass() ? NO : r;
-}
-
-static id (*orig_block_check)(id, SEL, id, id, id, id) = NULL;
-static id hook_block_check(id self, SEL _cmd, id uid, id pagePath, id launchFrom, id form) {
-    MARLog(@"[ENTRY] checkIfNeedBlockEnter uid=%@ path=%@ from=%@ form=%@",
-           MARDescribe(uid), MARDescribe(pagePath), MARDescribe(launchFrom), MARDescribe(form));
-    id ret = orig_block_check ? orig_block_check(self, _cmd, uid, pagePath, launchFrom, form) : nil;
-    MARLog(@"[ENTRY]   ret=%@", MARDescribe(ret));
-    return MAREntryBypass() ? nil : ret;
-}
-
-static void (*orig_logResponse)(id, SEL, id) = NULL;
-static void hook_logResponse(id self, SEL _cmd, id response) {
-    if (MARVerbose() && MARLooksLikeRiskText(response)) {
-        NSString *s = MARDescribe(response);
-        if (s.length > 3000) s = [s substringToIndex:3000];
-        MARLog(@"[ENTRY] BDPNetworkMonitor logResponse: %@", s);
-    }
-    if (orig_logResponse) orig_logResponse(self, _cmd, response);
-}
-
 #pragma mark - 安装
 
 typedef struct {
@@ -383,7 +323,7 @@ typedef struct {
 } MARRule;
 
 static MARRule kRules[] = {
-    // v3：真实方法（从 __objc_methlist 解出）
+    // v4：6 个真实 ObjC 方法（全部从 __objc_methlist 逐一核实存在）
     {"AWERewardedVideoManager", "videoAd:didClickCloseWithInfo:",
      (void *)hook_reward_close, (void **)&orig_reward_close},
     {"AWERewardedVideoManager", "broadcastWithEvent:params:",
@@ -396,19 +336,6 @@ static MARRule kRules[] = {
      (void *)hook_setFinished, (void **)&orig_setFinished},
     {"BDAROpenRewardSession", "reachEffectiveWillSendReward:index:",
      (void *)hook_reachEffective2, (void **)&orig_reachEffective2},
-    // 入口诊断
-    {"BDPBlockEnterModel", "initWithShouldIntercept:reason:",
-     (void *)hook_block_init2, (void **)&orig_block_init2},
-    {"BDPBlockEnterModel", "initWithShouldIntercept:reason:shouldReport:",
-     (void *)hook_block_init3, (void **)&orig_block_init3},
-    {"BDPBlockEnterModel", "isShouldIntercept",
-     (void *)hook_isShouldIntercept, (void **)&orig_isShouldIntercept},
-    {"BDPBlockEnterModel", "shouldIntercept",
-     (void *)hook_shouldIntercept, (void **)&orig_shouldIntercept},
-    {"BDPBlockEnterService", "checkIfNeedBlockEnterWithUniqueID:pagePath:launchFrom:entranceForm:",
-     (void *)hook_block_check, (void **)&orig_block_check},
-    {"BDPNetworkMonitor", "logResponse:",
-     (void *)hook_logResponse, (void **)&orig_logResponse},
 };
 
 static const int MARRuleCount = sizeof(kRules) / sizeof(kRules[0]);
@@ -432,8 +359,8 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v3 loaded modify=%d verbose=%d mode=%ld entryBypass=%d ====",
-               MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(), MAREntryBypass());
+        MARLog(@"==== MiniAppAdReward v4 loaded modify=%d verbose=%d mode=%ld ====",
+               MARModifyEnabled(), MARVerbose(), (long)MARRewardMode());
         MARInstallHooks();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
