@@ -1,4 +1,10 @@
-// MiniAppAdReward v15 — 汽水专用：v14 + 修复弹窗window吞触摸（点不动bug）
+// MiniAppAdReward v16 — 汽水专用：v15 + 真实广告对象探测 + 真实按钮事件自动关闭
+//
+// v16（2026-12-06）：用户截图证实 videoAd:didClickCloseWithInfo: 命中（领奖链通），
+//   缺的是主动关闭。hook show:retainTime:title:/videoAdDidLoadSuccess: 抓真实广告对象，
+//   上报其类名+关闭方法；加载成功后延迟 6s 逐个尝试 close/dismiss/skip 方法
+//   （真实方法调用，非坐标点击、非伪造领奖，领奖仍走原生回调）。
+// v15 旧注释：
 //
 // v15（2026-12-06）：用户实测 v14「打开几秒后点不动，音乐还在放」。
 //   根因=自建 windowLevel=3000 全屏透明 window 弹窗后没隐藏，吞掉所有触摸。
@@ -206,7 +212,7 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             Class AC = NSClassFromString(@"UIAlertController");
             Class UC = NSClassFromString(@"UIAlertAction");
             if (!AC || !UC) { MARLog(@"[ALERT] UIKit unavailable"); return; }
-            NSString *title = [NSString stringWithFormat:@"MAR v15 · %ld", (long)bit];
+            NSString *title = [NSString stringWithFormat:@"MAR v16 · %ld", (long)bit];
             NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
             id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
                 AC, @selector(alertControllerWithTitle:message:preferredStyle:),
@@ -522,11 +528,101 @@ static void hook_reward_close(id self, SEL _cmd, id videoAd, id info) {
     if (orig_reward_close) orig_reward_close(self, _cmd, videoAd, info);
 }
 
+// v16: 扫描真实广告对象上的「关闭/跳过/有效」方法，弹窗上报
+static NSString *MARScanAdMethods(id obj) {
+    if (!obj) return @"(nil)";
+    Class c = [obj class];
+    NSMutableArray *hits = [NSMutableArray array];
+    NSArray *keys = @[@"close", @"Close", @"dismiss", @"Dismiss", @"skip", @"Skip",
+                      @"effective", @"Effective", @"countdown", @"Countdown",
+                      @"reward", @"Reward"];
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(c, &n);
+    for (unsigned int i = 0; i < n; i++) {
+        NSString *mn = NSStringFromSelector(method_getName(list[i]));
+        for (NSString *k in keys) {
+            if ([mn rangeOfString:k].location != NSNotFound) { [hits addObject:mn]; break; }
+        }
+    }
+    if (list) free(list);
+    // 也扫父类（广告对象多是继承的）
+    Class sup = class_getSuperclass(c);
+    if (sup && sup != [NSObject class]) {
+        unsigned int m = 0;
+        Method *l2 = class_copyMethodList(sup, &m);
+        for (unsigned int i = 0; i < m; i++) {
+            NSString *mn = NSStringFromSelector(method_getName(l2[i]));
+            for (NSString *k in keys) {
+                if ([mn rangeOfString:k].location != NSNotFound) { [hits addObject:mn]; break; }
+            }
+        }
+        if (l2) free(l2);
+    }
+    return [NSString stringWithFormat:@"%@ : %@", NSStringFromClass(c),
+            hits.count ? [hits componentsJoinedByString:@", "] : @"(no close/skip methods)"];
+}
+
 // 汽水小游戏广告实现类（v32@0:8@16@24）
 static void (*orig_game_close)(id, SEL, id, id) = NULL;
 static void hook_game_close(id self, SEL _cmd, id videoAd, id info) {
+    // v16 上报真实广告对象（只在第一次命中时弹）
+    MARAlertOnce(@"REAL AD OBJECT", MARScanAdMethods(videoAd));
     MARHandleClose(self, _cmd, videoAd, info, "videoAd:didClickCloseWithInfo:");
     if (orig_game_close) orig_game_close(self, _cmd, videoAd, info);
+}
+
+// v16: hook show:retainTime:title: —— 拿到展示的广告 VC，上报它的方法（找关闭落点）
+static id (*orig_game_show)(id, SEL, id, NSInteger, id) = NULL;
+static id hook_game_show(id self, SEL _cmd, id param, NSInteger retain, id title) {
+    id vc = orig_game_show ? orig_game_show(self, _cmd, param, retain, title) : nil;
+    MARAlertOnce(@"AD SHOW VC", MARScanAdMethods(vc));
+    return vc;
+}
+
+// v16: hook videoAdDidLoadSuccess: —— 拿到真实广告对象，存全局供自动关闭用
+static id MARRealAdVideo = nil;
+static void (*orig_game_didLoad)(id, SEL, id) = NULL;
+static void hook_game_didLoad(id self, SEL _cmd, id videoAd) {
+    MARRealAdVideo = videoAd;
+    MARAlertOnce(@"AD OBJ LOADED", MARScanAdMethods(videoAd));
+    if (orig_game_didLoad) orig_game_didLoad(self, _cmd, videoAd);
+    // 加载成功后延迟触发自动关闭（默认 6s，确保进入可关闭阶段）
+    if (MARAutoSkip() && MARModifyEnabled()) {
+        double delay = MARAutoSkipDelay();
+        if (delay <= 0) delay = 6.0;
+        __weak id w = videoAd;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                MARRealAdVideo = w;
+                MARAutoCloseRealAd();
+            }
+        });
+    }
+}
+
+// v16: 通用「真实按钮事件」自动关闭 —— 扫描广告对象/控制器上的关闭方法逐个尝试。
+// 不坐标点击、不伪造 sendVerifiedReward；领奖完全走原生回调链。
+static void MARAutoCloseRealAd(void) {
+    id target = MARRealAdVideo;
+    if (!target) { MARLog(@"[AUTO16] no ad object, skip"); return; }
+    MARLog(@"[AUTO16] try close on %@", NSStringFromClass([target class]));
+    NSArray *cands = @[@"close", @"dismiss", @"closeAd", @"skip", @"skipAd",
+                       @"closeBtnClick", @"closeButtonClicked", @"dismissAd"];
+    for (NSString *m in cands) {
+        SEL s = sel_registerName(m.UTF8String);
+        if ([target respondsToSelector:s]) {
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(target, s);
+                MARLog(@"[AUTO16] called -[%@ %@]", NSStringFromClass([target class]), m);
+                MARAlertOnce(@"AUTO16 CLOSE TRY",
+                    [NSString stringWithFormat:@"called -[%@ %@]", NSStringFromClass([target class]), m]);
+                return; // 调一个就停，避免误触发多个
+            } @catch (__unused NSException *e) { }
+        }
+    }
+    MARAlertOnce(@"AUTO16 NO METHOD",
+        [NSString stringWithFormat:@"no close method on %@", NSStringFromClass([target class])]);
 }
 
 static void (*orig_open_close)(id, SEL, id, id) = NULL;
@@ -983,6 +1079,10 @@ static MARRule kRules[] = {
     // ===== v9: 只做汽水音乐 21.9.0（极速版规则已删除）=====
     {"BDPGameVideoAdvertisementImplHg", "videoAd:didClickCloseWithInfo:",
      (void *)hook_game_close, (void **)&orig_game_close},
+    {"BDPGameVideoAdvertisementImplHg", "show:retainTime:title:",
+     (void *)hook_game_show, (void **)&orig_game_show},
+    {"BDPGameVideoAdvertisementImplHg", "videoAdDidLoadSuccess:",
+     (void *)hook_game_didLoad, (void **)&orig_game_didLoad},
     {"BDPGameVideoAdvertisementImplHg", "_onStateAdClosedWithAdUnitID:count:",
      (void *)hook_closed2, (void **)&orig_closed2},
     {"BDPAppVideoAdvertisementImpl", "videoAd:didClickCloseWithInfo:",
@@ -1043,7 +1143,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v15 (Qishui only + fixed touch bug + event replay + real-button click) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v16 (Qishui only + real ad object probe + real-method auto close) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
