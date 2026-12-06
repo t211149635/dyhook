@@ -1,4 +1,16 @@
-// MiniAppAdReward v5 — 小游戏激励视频「提前关闭仍发奖」通用版
+// MiniAppAdReward v6 — 激励视频「自动关闭并领奖」+ v5 双宿主发奖链
+//
+// v6 变更（2026-12-06）：用户要「广告出现后自动关掉并领奖，完全不用手点」。
+//   用 dyld chained-fixup 反汇编确认汽水 BDARewardedVideoAdController 的关闭链：
+//     右上角按钮 closeBtnClick: → showAlert（弹确认框）→ confirmClose:（确认）
+//     → close → 回调 videoAd:didClickCloseWithInfo: → 发奖
+//   v6 自动走这条链（调 App 内部方法，不是模拟屏幕坐标点击）：
+//     - hook viewDidAppear: 延迟后自动调 becomeEffective + confirmClose:nil
+//     - hook showAlert 让弹确认框自动确认（即使用户手动点关闭也不用点第二次）
+//   两个宿主都有 BDARewardedVideoAdController（已核实方法表），同一 dylib 通吃。
+//   开关：MARAutoSkip=0 关闭自动跳过；MARAutoSkipDelay=秒数（默认 3.0）。
+//
+// v5 变更（2026-12-06）：
 //
 // 适用范围：抖音极速版 41.3.0 + 汽水音乐 21.9.0（同一 dylib 两个宿主通吃）
 //
@@ -76,6 +88,17 @@ static NSInteger MARRewardMode(void) {
 }
 
 static BOOL MARCloseSeen = NO;
+
+// v6: 自动跳过开关 + 延迟秒数
+static BOOL MARAutoSkip(void) {
+    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARAutoSkip"];
+    return v ? v.boolValue : YES;   // 默认开启自动跳过
+}
+
+static double MARAutoSkipDelay(void) {
+    NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARAutoSkipDelay"];
+    return v ? v.doubleValue : 3.0; // 广告出现后 3 秒自动关
+}
 
 #pragma mark - 对象描述
 
@@ -396,6 +419,82 @@ static void hook_reachEffective2(id self, SEL _cmd, id model, NSInteger index) {
     if (orig_reachEffective2) orig_reachEffective2(self, _cmd, model, index);
 }
 
+#pragma mark - v6 自动跳过（调 App 内部方法，非模拟点击）
+
+// 记录最近出现的激励视频控制器（weak，避免 retain）
+static __weak id MARCurrentRewardVC = nil;
+
+// 走 App 自己的「确认关闭 → 发奖」链：
+//   1) becomeEffective（若尚未有效）
+//   2) confirmClose:nil（内部会 close → videoAd:didClickCloseWithInfo: → 发奖）
+static void MARAutoCloseRewardVideo(id vc) {
+    if (!vc) return;
+    MARLog(@"[AUTO] closing reward video on %@", NSStringFromClass([vc class]));
+
+    // 先强制有效：让 App 认为用户已看完
+    SEL isEff = sel_registerName("isEffective");
+    BOOL eff = NO;
+    if ([vc respondsToSelector:isEff]) {
+        eff = ((BOOL (*)(id, SEL))objc_msgSend)(vc, isEff);
+    }
+    if (!eff && [vc respondsToSelector:sel_registerName("becomeEffective")]) {
+        MARLog(@"[AUTO]   becomeEffective");
+        ((void (*)(id, SEL))objc_msgSend)(vc, sel_registerName("becomeEffective"));
+    }
+
+    // 确认关闭：走 App 内部 close 链，不是模拟屏幕点击
+    SEL conf = sel_registerName("confirmClose:");
+    if ([vc respondsToSelector:conf]) {
+        MARLog(@"[AUTO]   confirmClose:");
+        ((void (*)(id, SEL, id))objc_msgSend)(vc, conf, nil);
+    } else {
+        // 兜底：直接 close
+        SEL cls = sel_registerName("close");
+        if ([vc respondsToSelector:cls]) {
+            MARLog(@"[AUTO]   close (fallback)");
+            ((void (*)(id, SEL))objc_msgSend)(vc, cls);
+        }
+    }
+}
+
+// hook viewDidAppear: 广告页出现 → 延迟后自动关
+static void (*orig_vc_viewDidAppear)(id, SEL, BOOL) = NULL;
+static void hook_vc_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_vc_viewDidAppear) orig_vc_viewDidAppear(self, _cmd, animated);
+    if (!MARAutoSkip() || !MARModifyEnabled()) return;
+
+    MARCurrentRewardVC = self;
+    MARLog(@"[AUTO] -[%@ viewDidAppear:] animated=%d -> schedule close in %.1fs",
+           NSStringFromClass([self class]), animated, MARAutoSkipDelay());
+    __weak id weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(MARAutoSkipDelay() * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            id vc = weakSelf;
+            if (!vc) { MARLog(@"[AUTO] vc deallocated, skip"); return; }
+            MARAutoCloseRewardVideo(vc);
+        }
+    });
+}
+
+// hook showAlert：如果确认弹窗还是弹出来了，自动点「确认关闭」
+static void (*orig_vc_showAlert)(id, SEL) = NULL;
+static void hook_vc_showAlert(id self, SEL _cmd) {
+    MARLog(@"[AUTO] -[%@ showAlert]", NSStringFromClass([self class]));
+    if (orig_vc_showAlert) orig_vc_showAlert(self, _cmd);
+    if (!MARAutoSkip() || !MARModifyEnabled()) return;
+    // 弹窗出现后极短延迟自动确认，避免和 viewDidAppear 的定时重复关闭
+    __weak id weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            id vc = weakSelf;
+            if (vc) MARAutoCloseRewardVideo(vc);
+        }
+    });
+}
+
 #pragma mark - 安装
 
 typedef struct {
@@ -437,6 +536,12 @@ static MARRule kRules[] = {
      (void *)hook_mannor_close, (void **)&orig_mannor_close},
     {"BDUGLuckyADRewardVideoManager", "videoAd:didClickCloseWithInfo:",
      (void *)hook_lucky_close, (void **)&orig_lucky_close},
+
+    // ===== v6 自动跳过（两宿主签名一致：viewDidAppear: v20@0:8B16 / showAlert v16@0:8）=====
+    {"BDARewardedVideoAdController", "viewDidAppear:",
+     (void *)hook_vc_viewDidAppear, (void **)&orig_vc_viewDidAppear},
+    {"BDARewardedVideoAdController", "showAlert",
+     (void *)hook_vc_showAlert, (void **)&orig_vc_showAlert},
 };
 
 static const int MARRuleCount = sizeof(kRules) / sizeof(kRules[0]);
@@ -460,8 +565,9 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v5 loaded modify=%d verbose=%d mode=%ld ====",
-               MARModifyEnabled(), MARVerbose(), (long)MARRewardMode());
+        MARLog(@"==== MiniAppAdReward v6 loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+               MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
+               MARAutoSkip(), MARAutoSkipDelay());
         MARInstallHooks();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
