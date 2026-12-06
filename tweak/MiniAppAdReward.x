@@ -14,7 +14,7 @@
 //     - hook showAlert（确认框弹出）→ 自动调 confirmClose:nil（等价于点确认）
 //     - 全程 [AUTO] 日志，确认链是否走通
 //   不调 isEffective / becomeEffective（不存在）；不模拟屏幕坐标点击。
-//   开关：MARAutoSkip=0 关闭自动跳过；MARAutoSkipDelay=秒数（默认 3.0）。
+//   开关：MARAutoSkip=0 关闭自动跳过；MARAutoSkipDelay=秒数（默认 1.5）。
 //
 // v5 变更（2026-12-06）：
 //
@@ -103,7 +103,7 @@ static BOOL MARAutoSkip(void) {
 
 static double MARAutoSkipDelay(void) {
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARAutoSkipDelay"];
-    return v ? v.doubleValue : 3.0; // 广告出现后 3 秒自动关
+    return v ? v.doubleValue : 1.5; // 倒计时开始后 1.5 秒自动关
 }
 
 #pragma mark - 对象描述
