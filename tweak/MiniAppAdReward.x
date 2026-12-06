@@ -141,7 +141,8 @@ static id MARPresentOnOwnWindow(id ac) {
         if (!MARAlertWindow) {
             id screen = [SC performSelector:@selector(mainScreen)];
             CGRect r = ((CGRect (*)(id, SEL))objc_msgSend)(screen, @selector(bounds));
-            id w = [[WC alloc] initWithFrame:r];
+            id w = ((id (*)(id, SEL, CGRect))objc_msgSend)(
+                [WC alloc], @selector(initWithFrame:), r);
             ((void (*)(id, SEL, double))objc_msgSend)(w, @selector(setWindowLevel:), 3000.0);
             // 背景透明，不挡广告画面
             Class CL = NSClassFromString(@"UIColor");
