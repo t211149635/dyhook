@@ -1,4 +1,4 @@
-// MiniAppAdReward v16 — 汽水专用：v15 + 真实广告对象探测 + 真实按钮事件自动关闭
+// MiniAppAdReward v17 — 汽水专用：hook 真实类 BDARVLynxViewController，激励达成即 close
 //
 // v16（2026-12-06）：用户截图证实 videoAd:didClickCloseWithInfo: 命中（领奖链通），
 //   缺的是主动关闭。hook show:retainTime:title:/videoAdDidLoadSuccess: 抓真实广告对象，
@@ -212,7 +212,7 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             Class AC = NSClassFromString(@"UIAlertController");
             Class UC = NSClassFromString(@"UIAlertAction");
             if (!AC || !UC) { MARLog(@"[ALERT] UIKit unavailable"); return; }
-            NSString *title = [NSString stringWithFormat:@"MAR v16 · %ld", (long)bit];
+            NSString *title = [NSString stringWithFormat:@"MAR v17 · %ld", (long)bit];
             NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
             id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
                 AC, @selector(alertControllerWithTitle:message:preferredStyle:),
@@ -582,21 +582,30 @@ static id hook_game_show(id self, SEL _cmd, id param, NSInteger retain, id title
 // v16: hook videoAdDidLoadSuccess: —— 拿到真实广告对象，存全局供自动关闭用
 static id MARRealAdVideo = nil;
 static void MARAutoCloseRealAd(void);  // 前向声明（定义在下方）
+static BOOL MARLynxDidClose = NO;      // v17 前向声明（定义在下方）
+static void MARLynxTryClose(id vc);    // v17 前向声明
 static void (*orig_game_didLoad)(id, SEL, id) = NULL;
 static void hook_game_didLoad(id self, SEL _cmd, id videoAd) {
     MARRealAdVideo = videoAd;
+    MARLynxDidClose = NO;   // v17: 每个新广告重置关闭标志
     MARAlertOnce(@"AD OBJ LOADED", MARScanAdMethods(videoAd));
     if (orig_game_didLoad) orig_game_didLoad(self, _cmd, videoAd);
-    // 加载成功后延迟触发自动关闭（默认 6s，确保进入可关闭阶段）
+    // v17: 主触发改在 videoBecomeInspired（事件驱动，零延迟）。
+    // 这里只做兜底：读广告真实 maxWatchTime，到点若还没关则强引用调用 close。
+    // 不再用 __weak（v16 根因：6s 后对象释放导致 target=nil）。
     if (MARAutoSkip() && MARModifyEnabled()) {
-        double delay = MARAutoSkipDelay();
-        if (delay <= 0) delay = 6.0;
-        __weak id w = videoAd;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+        id strongAd = videoAd;   // 强引用兜住，避免释放
+        double mw = 0;
+        SEL mwSel = sel_registerName("maxWatchTime");
+        if ([videoAd respondsToSelector:mwSel]) {
+            mw = ((double (*)(id, SEL))objc_msgSend)(videoAd, mwSel);
+        }
+        double fallback = mw > 0 ? (mw + 1.0) : 16.0;  // 真实时长+1s；读不到则 16s 保守兜底
+        MARLog(@"[V17] maxWatchTime=%.1f fallback=%.1f", mw, fallback);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fallback * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                MARRealAdVideo = w;
-                MARAutoCloseRealAd();
+                MARLynxTryClose(strongAd);
             }
         });
     }
@@ -624,6 +633,54 @@ static void MARAutoCloseRealAd(void) {
     }
     MARAlertOnce(@"AUTO16 NO METHOD",
         [NSString stringWithFormat:@"no close method on %@", NSStringFromClass([target class])]);
+}
+
+// ==================== v17: 真实广告类 BDARVLynxViewController 精确关闭 ====================
+// 截图证实：videoAdDidLoadSuccess: 的 videoAd 参数真实类 = BDARVLynxViewController，
+// 它原生有 close / videoBecomeInspired / videoPlayOverWithPosition: / maxWatchTime。
+// v16 失败根因：__weak 导致 6s 后对象释放 + 猜固定秒数。v17 改事件驱动，不用 weak。
+// hook -[BDARVLynxViewController close] (v16@0:8)：确认原生关闭链真的走到
+static void (*orig_lynx_close)(id, SEL) = NULL;
+static void hook_lynx_close(id self, SEL _cmd) {
+    MARAlertOnce(@"V17 NATIVE CLOSE", @"-[BDARVLynxViewController close] reached");
+    MARLog(@"[V17] native close reached on %@", NSStringFromClass([self class]));
+    MARLynxDidClose = YES;
+    if (orig_lynx_close) orig_lynx_close(self, _cmd);
+}
+
+// 主动调一次真实 close（带防重入；调用前置位，避免 hook_lynx_close 递归触发）
+static void MARLynxTryClose(id vc) {
+    if (!vc || MARLynxDidClose) return;
+    if (!MARAutoSkip() || !MARModifyEnabled()) return;
+    SEL c = sel_registerName("close");
+    if (![vc respondsToSelector:c]) {
+        MARAlertOnce(@"V17 NO CLOSE", @"BDARVLynxViewController has no -close selector");
+        return;
+    }
+    MARLynxDidClose = YES;
+    MARAlertOnce(@"V17 CLOSE FIRED", @"call -[BDARVLynxViewController close] now");
+    MARLog(@"[V17] fire -[BDARVLynxViewController close]");
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(vc, c);
+    } @catch (__unused NSException *e) { }
+}
+
+// hook -[BDARVLynxViewController videoBecomeInspired] (v16@0:8)
+// = 激励达成（可领奖、可关闭）→ 立即调原生 close，零延迟
+static void (*orig_lynx_inspired)(id, SEL) = NULL;
+static void hook_lynx_inspired(id self, SEL _cmd) {
+    MARAlertOnce(@"V17 INSPIRED", @"videoBecomeInspired hit -> close now");
+    MARLog(@"[V17] videoBecomeInspired hit on %@", NSStringFromClass([self class]));
+    if (orig_lynx_inspired) orig_lynx_inspired(self, _cmd);
+    MARLynxTryClose(self);
+}
+
+// hook -[BDARVLynxViewController videoPlayOverWithPosition:] (v24@0:8q16)：视频播完兜底
+static void (*orig_lynx_playover)(id, SEL, long long) = NULL;
+static void hook_lynx_playover(id self, SEL _cmd, long long pos) {
+    MARLog(@"[V17] videoPlayOver pos=%lld on %@", pos, NSStringFromClass([self class]));
+    if (orig_lynx_playover) orig_lynx_playover(self, _cmd, pos);
+    MARLynxTryClose(self);
 }
 
 static void (*orig_open_close)(id, SEL, id, id) = NULL;
@@ -1084,6 +1141,14 @@ static MARRule kRules[] = {
      (void *)hook_game_show, (void **)&orig_game_show},
     {"BDPGameVideoAdvertisementImplHg", "videoAdDidLoadSuccess:",
      (void *)hook_game_didLoad, (void **)&orig_game_didLoad},
+
+    // ===== v17: 真实广告类 BDARVLynxViewController 精确关闭（截图证实）=====
+    {"BDARVLynxViewController", "videoBecomeInspired",
+     (void *)hook_lynx_inspired, (void **)&orig_lynx_inspired},
+    {"BDARVLynxViewController", "videoPlayOverWithPosition:",
+     (void *)hook_lynx_playover, (void **)&orig_lynx_playover},
+    {"BDARVLynxViewController", "close",
+     (void *)hook_lynx_close, (void **)&orig_lynx_close},
     {"BDPGameVideoAdvertisementImplHg", "_onStateAdClosedWithAdUnitID:count:",
      (void *)hook_closed2, (void **)&orig_closed2},
     {"BDPAppVideoAdvertisementImpl", "videoAd:didClickCloseWithInfo:",
@@ -1144,7 +1209,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v16 (Qishui only + real ad object probe + real-method auto close) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v17 (Qishui only + BDARVLynxViewController videoBecomeInspired -> close) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
