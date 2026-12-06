@@ -1,4 +1,9 @@
-// MiniAppAdReward v13 — 汽水专用：v12 + 全局 VC 探测真实广告类 + 真实按钮模拟点击
+// MiniAppAdReward v14 — 汽水专用：v13 + 独立弹窗窗口 + 事件落盘回放 + 真实按钮模拟点击
+//
+// v14（2026-12-06）：用户实测 v13 广告页 0 弹窗。根因=广告页抢占 keyWindow，
+//   普通 present 弹不出来。修复：自建 windowLevel=3000 的透明 UIWindow 弹窗；
+//   所有关键事件写入 NSUserDefaults，下次启动弹窗回放（广告页弹窗失败的兜底通道）。
+// v13 旧注释：
 //
 // v13（2026-12-06）：用户实测 v12 16/16 hook 装上、广告过程 0 命中 → 广告
 //   不走 BDARewardedVideoAdController。改为 hook UIViewController viewDidAppear:，
@@ -123,6 +128,50 @@ static void MARLog(NSString *fmt, ...) {
 
 #pragma mark - v11 弹窗自检（不依赖通知权限，重签包里 100% 可见）
 
+// 独立高层级 window：广告页会抢占 keyWindow，普通 keyWindow present 会弹不出来。
+// 用自建 UIWindow + windowLevel=3000（高于系统 alert），任何页面都能盖住。
+static id MARAlertWindow = nil;
+static id MARAlertRootVC = nil;
+static id MARPresentOnOwnWindow(id ac) {
+    @try {
+        Class WC = NSClassFromString(@"UIWindow");
+        Class VC = NSClassFromString(@"UIViewController");
+        Class SC = NSClassFromString(@"UIScreen");
+        if (!WC || !VC || !SC) return nil;
+        if (!MARAlertWindow) {
+            id screen = [SC performSelector:@selector(mainScreen)];
+            CGRect r = ((CGRect (*)(id, SEL))objc_msgSend)(screen, @selector(bounds));
+            id w = [[WC alloc] initWithFrame:r];
+            ((void (*)(id, SEL, double))objc_msgSend)(w, @selector(setWindowLevel:), 3000.0);
+            // 背景透明，不挡广告画面
+            Class CL = NSClassFromString(@"UIColor");
+            if (CL) {
+                id clear = [CL performSelector:@selector(clearColor)];
+                ((void (*)(id, SEL, id))objc_msgSend)(w, @selector(setBackgroundColor:), clear);
+            }
+            MARAlertWindow = w;
+        }
+        if (!MARAlertRootVC) {
+            id vc = [[VC alloc] init];
+            ((void (*)(id, SEL, id))objc_msgSend)(MARAlertWindow, @selector(setRootViewController:), vc);
+            MARAlertRootVC = vc;
+        }
+        ((void (*)(id, SEL))objc_msgSend)(MARAlertWindow, @selector(makeKeyAndVisible));
+        // 若上一个还在，先收掉
+        id cur = [MARAlertRootVC valueForKey:@"presentedViewController"];
+        if (cur) {
+            ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+                MARAlertRootVC, @selector(dismissViewControllerAnimated:completion:), NO, nil);
+        }
+        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+            MARAlertRootVC, @selector(presentViewController:animated:completion:), ac, YES, nil);
+        return ac;
+    } @catch (NSException *e) {
+        MARLog(@"[ALERT] own-window exception: %@", e.reason);
+        return nil;
+    }
+}
+
 // 只弹一次，累积式：把整个流程状态拼成一条消息。
 static NSInteger MARAlertSeen = 0;
 static void MARAlertMsg(NSString *tag, NSString *detail) {
@@ -134,20 +183,8 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
         @try {
             Class AC = NSClassFromString(@"UIAlertController");
             Class UC = NSClassFromString(@"UIAlertAction");
-            Class AP = NSClassFromString(@"UIApplication");
-            if (!AC || !UC || !AP) { MARLog(@"[ALERT] UIKit unavailable"); return; }
-            id app = [AP performSelector:@selector(sharedApplication)];
-            id win = [app valueForKey:@"keyWindow"];
-            id root = [win valueForKey:@"rootViewController"];
-            while (root) {
-                id p = [root valueForKey:@"presentedViewController"];
-                if (!p) break;
-                root = p;
-            }
-            if (!root || ![root respondsToSelector:@selector(presentViewController:animated:completion:)]) {
-                MARLog(@"[ALERT] no rootVC"); return;
-            }
-            NSString *title = [NSString stringWithFormat:@"MAR v13 · %ld", (long)bit];
+            if (!AC || !UC) { MARLog(@"[ALERT] UIKit unavailable"); return; }
+            NSString *title = [NSString stringWithFormat:@"MAR v14 · %ld", (long)bit];
             NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
             id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
                 AC, @selector(alertControllerWithTitle:message:preferredStyle:),
@@ -158,12 +195,10 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             if (action && [ac respondsToSelector:@selector(addAction:)]) {
                 [ac performSelector:@selector(addAction:) withObject:action];
             }
-            // root 是 id，编译器不认识 UIViewController 的方法，必须走 objc_msgSend
-            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                root, @selector(presentViewController:animated:completion:), ac, YES, nil);
-            MARLog(@"[ALERT] shown #%ld", (long)MARAlertSeen);
+            id shown = MARPresentOnOwnWindow(ac);  // 自建 window，不依赖 keyWindow
+            MARLog(@"[ALERT] shown #%ld ownWindow=%d", (long)MARAlertSeen, shown != nil);
             // 2 秒后自动消失，不挡广告操作
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 @try {
                     if ([ac respondsToSelector:@selector(isBeingPresented)] &&
@@ -180,7 +215,21 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
 
 // 按 tag 去重：同一个 hook 只弹一次窗，避免广告倒计时刷屏
 static NSMutableSet *MARAlertOnceSet = nil;
+static void MARRecordEvent(NSString *tag, NSString *detail) {
+    // 持久化到 NSUserDefaults，供下次启动回放（广告页弹窗失败时的兜底通道）
+    @try {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        NSMutableArray *ev = [NSMutableArray arrayWithArray:
+                              ([ud objectForKey:@"MAREvents"] ?: @[])];
+        [ev addObject:[NSString stringWithFormat:@"%@ | %@", tag, detail]];
+        if (ev.count > 40) [ev removeObjectsInRange:NSMakeRange(0, ev.count - 40)];
+        [ud setObject:ev forKey:@"MAREvents"];
+        [ud synchronize];
+    } @catch (__unused NSException *e) { }
+    MARLog(@"[EVENT] %@ | %@", tag, detail);
+}
 static void MARAlertOnce(NSString *tag, NSString *detail) {
+    MARRecordEvent(tag, detail);   // 先落盘，再弹窗
     static dispatch_once_t o;
     dispatch_once(&o, ^{ MARAlertOnceSet = [NSMutableSet set]; });
     @synchronized (MARAlertOnceSet) {
@@ -969,13 +1018,29 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v13 (Qishui only + global VC probe + real-button click) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v14 (Qishui only + own-window alert + event replay + real-button click) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
         MARInstallHooks();
+        // v14 启动回放：把上次广告期间记录的事件弹出来（广告页弹窗失败时的兜底通道）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                @try {
+                    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                    NSArray *ev = [ud objectForKey:@"MAREvents"];
+                    if (ev.count > 0) {
+                        MARAlertMsg(@"LAST SESSION EVENTS",
+                            [ev componentsJoinedByString:@"\n"]);
+                        [ud removeObjectForKey:@"MAREvents"];
+                        [ud synchronize];
+                    }
+                } @catch (__unused NSException *e) { }
+            }
+        });
         // 启动弹窗 #1：证明 dylib 真的被加载了（不需要通知权限）
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 MARAlertMsg(@"DYLIB LOADED",
