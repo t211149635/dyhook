@@ -1,4 +1,10 @@
-// MiniAppAdReward v14 — 汽水专用：v13 + 独立弹窗窗口 + 事件落盘回放 + 真实按钮模拟点击
+// MiniAppAdReward v15 — 汽水专用：v14 + 修复弹窗window吞触摸（点不动bug）
+//
+// v15（2026-12-06）：用户实测 v14「打开几秒后点不动，音乐还在放」。
+//   根因=自建 windowLevel=3000 全屏透明 window 弹窗后没隐藏，吞掉所有触摸。
+//   修复：加 MARHideAlertWindow()，OK handler + 自动消失 completion 都调用，
+//   弹窗一消失立即 setHidden:YES + resignKeyWindow，恢复界面触摸。
+// v14 旧注释：
 //
 // v14（2026-12-06）：用户实测 v13 广告页 0 弹窗。根因=广告页抢占 keyWindow，
 //   普通 present 弹不出来。修复：自建 windowLevel=3000 的透明 UIWindow 弹窗；
@@ -132,6 +138,21 @@ static void MARLog(NSString *fmt, ...) {
 // 用自建 UIWindow + windowLevel=3000（高于系统 alert），任何页面都能盖住。
 static id MARAlertWindow = nil;
 static id MARAlertRootVC = nil;
+
+// 关键：弹窗消失后必须隐藏 window，否则透明全屏 window 会吞掉所有触摸
+// （v14 的 bug：能弹窗但界面点不动，音乐还在放）。
+static void MARHideAlertWindow(void) {
+    @try {
+        if (!MARAlertWindow) return;
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(
+            MARAlertWindow, @selector(setHidden:), YES);
+        SEL rk = @selector(resignKeyWindow);
+        if ([MARAlertWindow respondsToSelector:rk]) {
+            ((void (*)(id, SEL))objc_msgSend)(MARAlertWindow, rk);
+        }
+    } @catch (__unused NSException *e) { }
+}
+
 static id MARPresentOnOwnWindow(id ac) {
     @try {
         Class WC = NSClassFromString(@"UIWindow");
@@ -185,28 +206,31 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             Class AC = NSClassFromString(@"UIAlertController");
             Class UC = NSClassFromString(@"UIAlertAction");
             if (!AC || !UC) { MARLog(@"[ALERT] UIKit unavailable"); return; }
-            NSString *title = [NSString stringWithFormat:@"MAR v14 · %ld", (long)bit];
+            NSString *title = [NSString stringWithFormat:@"MAR v15 · %ld", (long)bit];
             NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
             id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
                 AC, @selector(alertControllerWithTitle:message:preferredStyle:),
                 title, msg, 1);
             if (!ac) { MARLog(@"[ALERT] ac nil"); return; }
+            // OK handler：点确认时隐藏自建 window，恢复触摸
+            void (^okHandler)(id) = ^(id __unused a) { MARHideAlertWindow(); };
             id action = ((id (*)(Class, SEL, id, NSInteger, id))objc_msgSend)(
-                UC, @selector(actionWithTitle:style:handler:), @"OK", 0, nil);
+                UC, @selector(actionWithTitle:style:handler:), @"OK", 0, okHandler);
             if (action && [ac respondsToSelector:@selector(addAction:)]) {
                 [ac performSelector:@selector(addAction:) withObject:action];
             }
             id shown = MARPresentOnOwnWindow(ac);  // 自建 window，不依赖 keyWindow
             MARLog(@"[ALERT] shown #%ld ownWindow=%d", (long)MARAlertSeen, shown != nil);
-            // 2 秒后自动消失，不挡广告操作
+            // 5 秒后自动消失（带 completion 隐藏 window，恢复触摸）
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 @try {
                     if ([ac respondsToSelector:@selector(isBeingPresented)] &&
                         !((BOOL (*)(id, SEL))objc_msgSend)(ac, @selector(isBeingPresented))) return;
+                    void (^done)(void) = ^{ MARHideAlertWindow(); };
                     ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
-                        ac, @selector(dismissViewControllerAnimated:completion:), YES, nil);
-                } @catch (__unused NSException *e) { }
+                        ac, @selector(dismissViewControllerAnimated:completion:), YES, done);
+                } @catch (__unused NSException *e) { MARHideAlertWindow(); }
             });
         } @catch (NSException *e) {
             MARLog(@"[ALERT] exception: %@", e.reason);
@@ -1019,7 +1043,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v14 (Qishui only + own-window alert + event replay + real-button click) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v15 (Qishui only + fixed touch bug + event replay + real-button click) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
