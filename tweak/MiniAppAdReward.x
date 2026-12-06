@@ -143,7 +143,9 @@ static void MARAlertMsg(NSString *tag, NSString *detail) {
             if (action && [ac respondsToSelector:@selector(addAction:)]) {
                 [ac performSelector:@selector(addAction:) withObject:action];
             }
-            [root presentViewController:ac animated:YES completion:nil];
+            // root 是 id，编译器不认识 UIViewController 的方法，必须走 objc_msgSend
+            ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+                root, @selector(presentViewController:animated:completion:), ac, YES, nil);
             MARLog(@"[ALERT] shown #%ld", (long)MARAlertSeen);
         } @catch (NSException *e) {
             MARLog(@"[ALERT] exception: %@", e.reason);
