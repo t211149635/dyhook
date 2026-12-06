@@ -581,6 +581,7 @@ static id hook_game_show(id self, SEL _cmd, id param, NSInteger retain, id title
 
 // v16: hook videoAdDidLoadSuccess: —— 拿到真实广告对象，存全局供自动关闭用
 static id MARRealAdVideo = nil;
+static void MARAutoCloseRealAd(void);  // 前向声明（定义在下方）
 static void (*orig_game_didLoad)(id, SEL, id) = NULL;
 static void hook_game_didLoad(id self, SEL _cmd, id videoAd) {
     MARRealAdVideo = videoAd;
