@@ -106,6 +106,51 @@ static void MARLog(NSString *fmt, ...) {
     for (NSString *path in MARLogPaths()) MARAppendLine(path, line);
 }
 
+#pragma mark - v11 弹窗自检（不依赖通知权限，重签包里 100% 可见）
+
+// 只弹一次，累积式：把整个流程状态拼成一条消息。
+static NSInteger MARAlertSeen = 0;
+static void MARAlertMsg(NSString *tag, NSString *detail) {
+    // 用位掩码标记阶段，避免重复弹窗刷屏
+    NSInteger bit = 1 << MARAlertSeen;
+    MARAlertSeen++;
+    MARLog(@"[ALERT#%ld %@] %@", (long)MARAlertSeen, tag, detail);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            Class AC = NSClassFromString(@"UIAlertController");
+            Class UC = NSClassFromString(@"UIAlertAction");
+            Class AP = NSClassFromString(@"UIApplication");
+            if (!AC || !UC || !AP) { MARLog(@"[ALERT] UIKit unavailable"); return; }
+            id app = [AP performSelector:@selector(sharedApplication)];
+            id win = [app valueForKey:@"keyWindow"];
+            id root = [win valueForKey:@"rootViewController"];
+            while (root) {
+                id p = [root valueForKey:@"presentedViewController"];
+                if (!p) break;
+                root = p;
+            }
+            if (!root || ![root respondsToSelector:@selector(presentViewController:animated:completion:)]) {
+                MARLog(@"[ALERT] no rootVC"); return;
+            }
+            NSString *title = [NSString stringWithFormat:@"MAR v11 · %ld", (long)bit];
+            NSString *msg = [NSString stringWithFormat:@"%@\n%@", tag, detail];
+            id ac = ((id (*)(Class, SEL, id, id, NSInteger))objc_msgSend)(
+                AC, @selector(alertControllerWithTitle:message:preferredStyle:),
+                title, msg, 1);
+            if (!ac) { MARLog(@"[ALERT] ac nil"); return; }
+            id action = ((id (*)(Class, SEL, id, NSInteger, id))objc_msgSend)(
+                UC, @selector(actionWithTitle:style:handler:), @"OK", 0, nil);
+            if (action && [ac respondsToSelector:@selector(addAction:)]) {
+                [ac performSelector:@selector(addAction:) withObject:action];
+            }
+            [root presentViewController:ac animated:YES completion:nil];
+            MARLog(@"[ALERT] shown #%ld", (long)MARAlertSeen);
+        } @catch (NSException *e) {
+            MARLog(@"[ALERT] exception: %@", e.reason);
+        }
+    });
+}
+
 #pragma mark - 开关
 
 static BOOL MARModifyEnabled(void) {
@@ -672,21 +717,28 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v10 (Qishui only + badge) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v11 (Qishui only + popup diag) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
-        MARBadge(10);   // dylib 活着
         MARInstallHooks();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+        // 启动弹窗 #1：证明 dylib 真的被加载了（不需要通知权限）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            @autoreleasepool { MARInstallHooks(); }
+            @autoreleasepool {
+                MARAlertMsg(@"DYLIB LOADED",
+                    [NSString stringWithFormat:@"tweak in memory. hooks now=%d/%d. Open a mini-game ad to test.",
+                     MARInstallCount, MARRuleCount]);
+            }
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 MARInstallHooks();
                 MARLog(@"[STATUS] installed=%d/%d", MARInstallCount, MARRuleCount);
+                MARAlertMsg(@"HOOKS INSTALLED",
+                    [NSString stringWithFormat:@"installed %d/%d hooks. If ad still manual, the ad VC is a DIFFERENT class.",
+                     MARInstallCount, MARRuleCount]);
             }
         });
     }
