@@ -1,4 +1,16 @@
-// MiniAppAdReward v7 — 激励视频「自动关闭并领奖」+ v5 双宿主发奖链
+// MiniAppAdReward v9 — 汽水音乐专用：倒计时开始即「直接返回领取奖励」
+//
+// v9 变更（2026-12-06）：
+//   用户要求：只做汽水音乐；不再延迟，倒计时开始、广告进入可关闭阶段后立即领奖。
+//   反汇编 BDARewardedVideoAdController 证实：
+//     - 该类其实有 isEffective / becomeEffective（v7 注释误判为没有）；
+//     - closeBtnClick: 与 confirmClose: 最终都 tail-call 同一个底层 `close`
+//       （v16@0:8 无参）→ 直接调 close 可绕过 closeBtnClick 的 AB 状态检查；
+//     - getCallBackInfo（@16@0:8）构造回传给小游戏的奖励字典 —— 改写它最直接。
+//   v9 链：hook startCountdownIfNeeded → 下一次 runloop 立即
+//     becomeEffective（标有效）→ close（原生关闭，走 videoAd:didClickCloseWithInfo:）
+//     → v5 发奖 hook 改写 info + 调 App 发奖链；hook getCallBackInfo 改写回传参数。
+//   规则表只保留汽水（删掉极速版 6 条）。默认延迟 0（无延迟）。
 //
 // v7 变更（2026-12-06）：修复 v6 自动跳过不生效。
 //   v6 失败根因（查 all_methods_qishui.txt 方法表证实）：
@@ -111,7 +123,7 @@ static BOOL MARAutoSkip(void) {
 
 static double MARAutoSkipDelay(void) {
     NSNumber *v = [[NSUserDefaults standardUserDefaults] objectForKey:@"MARAutoSkipDelay"];
-    return v ? v.doubleValue : 1.5; // 倒计时开始后 1.5 秒自动关
+    return v ? v.doubleValue : 0.0; // v9: 倒计时开始即关（默认 0 延迟）
 }
 
 #pragma mark - 对象描述
@@ -438,48 +450,63 @@ static void hook_reachEffective2(id self, SEL _cmd, id model, NSInteger index) {
 // 防重复：每个 vc 只自动触发一次关闭
 static char MARAutoClosedKey;
 
-// 第一步：等价于点右上角关闭按钮（closeBtnClick: v24@0:8@16）
-// closeBtnClick: 内部有 cbnz w22 状态检查，必须在 startCountdownIfNeeded
-// （倒计时开始＝广告可关闭）之后调用才有效 —— 这正是 v6 失败的原因。
-static void MARAutoClickClose(id vc) {
+// v9: 强制有效 + 直接调底层 close，绕开 closeBtnClick:/confirmClose: 的 AB 状态检查。
+// 反汇编证实：closeBtnClick: 与 confirmClose: 最终都 tail-call 同一个无参 `close`，
+// 所以直接 close 才是可靠的关闭落点；先 becomeEffective 保证 isEffective=YES 能发奖。
+static void MARAutoGrantAndClose(id vc) {
     if (!vc) return;
     if (objc_getAssociatedObject(vc, &MARAutoClosedKey)) return;
     objc_setAssociatedObject(vc, &MARAutoClosedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    MARLog(@"[AUTO] clicking close on %@", NSStringFromClass([vc class]));
-    SEL cb = sel_registerName("closeBtnClick:");
-    if ([vc respondsToSelector:cb]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(vc, cb, nil);
-        MARLog(@"[AUTO]   closeBtnClick: called");
+    MARLog(@"[AUTO] grant+close on %@", NSStringFromClass([vc class]));
+
+    // 1) 强制标记为已有效观看（本来要播完才 isEffective=YES）
+    SEL isEff = sel_registerName("isEffective");
+    BOOL eff = NO;
+    if ([vc respondsToSelector:isEff]) {
+        eff = ((BOOL (*)(id, SEL))objc_msgSend)(vc, isEff);
+    }
+    if (!eff && [vc respondsToSelector:sel_registerName("becomeEffective")]) {
+        ((void (*)(id, SEL))objc_msgSend)(vc, sel_registerName("becomeEffective"));
+        MARLog(@"[AUTO]   becomeEffective called");
     } else {
-        MARLog(@"[AUTO]   !! no closeBtnClick: on %@", NSStringFromClass([vc class]));
+        MARLog(@"[AUTO]   isEffective already=%d", eff);
+    }
+
+    // 2) 直接调底层无参 close → 走原生 videoAd:didClickCloseWithInfo: → v5 发奖 hook
+    SEL cl = sel_registerName("close");
+    if ([vc respondsToSelector:cl]) {
+        ((void (*)(id, SEL))objc_msgSend)(vc, cl);
+        MARLog(@"[AUTO]   close called");
+    } else {
+        MARLog(@"[AUTO]   !! no close selector on %@", NSStringFromClass([vc class]));
     }
 }
 
 // hook startCountdownIfNeeded（v16@0:8）：倒计时开始＝广告进入可关闭阶段
+// v9：0 延迟，下一次 runloop 立即领奖关闭
 static void (*orig_vc_countdown)(id, SEL) = NULL;
 static void hook_vc_countdown(id self, SEL _cmd) {
-    MARLog(@"[AUTO] -[%@ startCountdownIfNeeded]", NSStringFromClass([self class]));
+    MARLog(@"[AUTO] -[%@ startCountdownIfNeeded] -> immediate grant+close",
+           NSStringFromClass([self class]));
     if (orig_vc_countdown) orig_vc_countdown(self, _cmd);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
     __weak id weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(MARAutoSkipDelay() * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             id vc = weakSelf;
-            if (vc) MARAutoClickClose(vc);
+            if (vc) MARAutoGrantAndClose(vc);
             else MARLog(@"[AUTO] vc deallocated at countdown, skip");
         }
     });
 }
 
-// hook viewDidAppear: 兜底（若 startCountdownIfNeeded 不触发，延迟更长）
+// hook viewDidAppear: 兜底（若 startCountdownIfNeeded 不触发，短延迟再试）
 static void (*orig_vc_viewDidAppear)(id, SEL, BOOL) = NULL;
 static void hook_vc_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_vc_viewDidAppear) orig_vc_viewDidAppear(self, _cmd, animated);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
-    double fallback = MARAutoSkipDelay() + 5.0;
+    double fallback = MARAutoSkipDelay() + 1.0;
     MARLog(@"[AUTO] -[%@ viewDidAppear:] animated=%d (fallback in %.1fs)",
            NSStringFromClass([self class]), animated, fallback);
     __weak id weakSelf = self;
@@ -488,7 +515,7 @@ static void hook_vc_viewDidAppear(id self, SEL _cmd, BOOL animated) {
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
             id vc = weakSelf;
-            if (vc) MARAutoClickClose(vc);
+            if (vc) MARAutoGrantAndClose(vc);
         }
     });
 }
@@ -500,18 +527,13 @@ static void hook_vc_showAlert(id self, SEL _cmd) {
     if (orig_vc_showAlert) orig_vc_showAlert(self, _cmd);
     if (!MARAutoSkip() || !MARModifyEnabled()) return;
     __weak id weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
             id vc = weakSelf;
             if (!vc) return;
-            SEL cf = sel_registerName("confirmClose:");
-            if ([vc respondsToSelector:cf]) {
-                MARLog(@"[AUTO]   confirmClose: called");
-                ((void (*)(id, SEL, id))objc_msgSend)(vc, cf, nil);
-            } else {
-                MARLog(@"[AUTO]   !! no confirmClose: on %@", NSStringFromClass([vc class]));
-            }
+            // v9: 弹窗兜底直接走 grant+close（内含防重复），不再裸调 confirmClose:
+            MARAutoGrantAndClose(vc);
         }
     });
 }
@@ -523,11 +545,19 @@ static void hook_vc_close(id self, SEL _cmd) {
     if (orig_vc_close) orig_vc_close(self, _cmd);
 }
 
-// v8 诊断：getCallBackInfo 命中说明控制器走到回调构造阶段
+// v9: getCallBackInfo 构造回传给小游戏的奖励字典 —— 改这里最直接影响领奖结果
 static id (*orig_vc_callback)(id, SEL) = NULL;
 static id hook_vc_callback(id self, SEL _cmd) {
     id r = orig_vc_callback ? orig_vc_callback(self, _cmd) : nil;
-    MARLog(@"[AUTO] -[%@ getCallBackInfo] -> %@", NSStringFromClass([self class]), MARDescribe(r));
+    MARLog(@"[AUTO] -[%@ getCallBackInfo] raw -> %@", NSStringFromClass([self class]), MARDescribe(r));
+    if (MARModifyEnabled() && MARAutoSkip() && r) {
+        NSMutableDictionary *m = MARMutateInfo(r);
+        if (m) {
+            MARLog(@"[AUTO]   getCallBackInfo MUTATED -> %@", MARDescribe(m));
+            return m;
+        }
+        MARMutateObject(r);
+    }
     return r;
 }
 
@@ -541,21 +571,7 @@ typedef struct {
 } MARRule;
 
 static MARRule kRules[] = {
-    // ===== 极速版 41.3.0 =====
-    {"AWERewardedVideoManager", "videoAd:didClickCloseWithInfo:",
-     (void *)hook_reward_close, (void **)&orig_reward_close},
-    {"AWERewardedVideoManager", "broadcastWithEvent:params:",
-     (void *)hook_reward_broadcast, (void **)&orig_reward_broadcast},
-    {"BDPGameVideoAdvertisementImplHg", "_onStateAdClosedWithAdUnitID:count:mode:",
-     (void *)hook_closed3, (void **)&orig_closed3},
-    {"BDPAppVideoAdvertisementImpl", "p_invokeVideoAdCallbackByState:rewardedVideo:extarData:",
-     (void *)hook_invoke_cb, (void **)&orig_invoke_cb},
-    {"BDPGameRewardVideoAdSession", "setFinished:",
-     (void *)hook_setFinished, (void **)&orig_setFinished},
-    {"BDAROpenRewardSession", "reachEffectiveWillSendReward:index:",
-     (void *)hook_reachEffective2, (void **)&orig_reachEffective2},
-
-    // ===== 汽水音乐 21.9.0 =====
+    // ===== v9: 只做汽水音乐 21.9.0（极速版规则已删除）=====
     {"BDPGameVideoAdvertisementImplHg", "videoAd:didClickCloseWithInfo:",
      (void *)hook_game_close, (void **)&orig_game_close},
     {"BDPGameVideoAdvertisementImplHg", "_onStateAdClosedWithAdUnitID:count:",
@@ -607,7 +623,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v8 loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v9 (Qishui only) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
