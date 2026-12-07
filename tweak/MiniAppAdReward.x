@@ -1,4 +1,4 @@
-// MiniAppAdReward v19 — 汽水专用：v18 逻辑（1s 关闭）+ 无弹窗
+// MiniAppAdReward v20 — 汽水专用：v19 逻辑（0.5s 关闭）+ 无弹窗
 //
 // v16（2026-12-06）：用户截图证实 videoAd:didClickCloseWithInfo: 命中（领奖链通），
 //   缺的是主动关闭。hook show:retainTime:title:/videoAdDidLoadSuccess: 抓真实广告对象，
@@ -495,7 +495,7 @@ static void hook_game_didLoad(id self, SEL _cmd, id videoAd) {
     // 加载成功后延迟触发自动关闭（默认 6s，确保进入可关闭阶段）
     if (MARAutoSkip() && MARModifyEnabled()) {
         double delay = MARAutoSkipDelay();
-        if (delay <= 0) delay = 1.0;   // v19: 2s -> 1s（按用户要求）
+        if (delay <= 0) delay = 0.5;   // v20: 1s -> 0.5s（按用户要求）
         __weak id w = videoAd;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -1049,7 +1049,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v19 (Qishui only + 1s close + no popups) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v20 (Qishui only + 0.5s close + no popups) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
