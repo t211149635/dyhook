@@ -1,14 +1,22 @@
-// BanBypass.m v24 — 《守了个桥》(appid tt818df7301e82d58b02) 封禁弹窗屏蔽（iOS 注入版）
+// BanBypass.m v25 — 《守了个桥》(appid tt818df7301e82d58b02) 封禁弹窗屏蔽（iOS 注入版）
 //
-// v23 真机反馈：dylib 已加载、9 个 hook 全部安装 OK，但一进游戏整个 App 闪退。
-// 排查出 v23 两个可能导致闪退/失效的缺陷，v24 修正：
-//   1) 找 gmssbo6q 时只找第一次出现（那是调用点 r.gmssbo6q()），插 return; 破坏了无关代码；
-//      v24 改为识别定义 gmssbo6q=function(...){...}，并用括号配对把函数体内容整体替换为 "return;" + 空格（等长）。
-//   2) 异步 completion block 的包装没有校验参数类型（若 block 第一个参数是 BOOL 等非对象值，isKindOfClass 会崩）；
-//      v24 先读取 block 签名，按签名里的类型只对对象参数尝试补丁；签名解析失败则不包装原样传递。
-//   3) 全部内存补丁改为等长（不增删长度）：gmssbo6q 函数体改写 + "openid_ban" 字符串等长替换。
-//   4) 新增 hook：-[BDPPkgFileDecrypter decryptedMutableData:inRange:]（日志 + 若是 NSMutableData 就地等长补丁）。
-//   5) 浮层显示各 hook 调用计数与 block 签名，便于定位真实读取路径。
+// 历史：
+//   v21 只做沙盒磁盘扫描替换（真机未生效）；
+//   v22 加 hook + 扫描，真机仍弹窗；
+//   v23 加诊断浮层，真机定位到：dylib 已加载、9 个 hook 全 OK、沙盒无 .pkg；但一进游戏整个 App 闪退；
+//   v24 修正 gmssbo6q 定位 + block 签名判断，但真机点开游戏仍闪退。
+//
+// v25 目标：先保证「绝不闪退」，同时继续屏蔽弹窗：
+//   1) 彻底去掉通用启发式 JS 改写（v23/v24 的括号配对/全局字符串替换可能把 iOS 真实 JS 改出语法错误 → 宿主崩溃）：
+//      - gmssbo6q 只接受「简单函数体」：定义形如 gmssbo6q=function(...){简单体}，且体内不含引号/模板/注释才改写；
+//        函数体整体等长替换为 "return;" + 空格。任何可疑情况跳过改写，并把实际源码片段写入日志。
+//      - "openid_ban" 只替换处于比较表达式里的字面量（后面是 != / ==，或前面是 == / !=），等长替换为 !0/*bbbbbb*/。
+//   2) 异步读取的 completion block 只在「返回 void、全部参数都是对象、参数 1~3 个」时才用对应参数个数的强类型 wrapper 包装；
+//      其他情况原样透传，不包装。避免 v23 那种乱包 block 导致崩溃。
+//   3) 同步 hook 返回的数据改为 NSMutableData（原实现返回不可变 copy，若下游按可变数据使用可能崩）。
+//   4) 新增崩溃捕获：SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGTRAP + 未捕获 NSError 异常，把调用栈（镜像+偏移）写到
+//      Documents/banbypass_crash.log；方便直接定位崩溃点。
+//   5) 首次见到含 gmssbo6q / "openid_ban" 的 JS 数据时，把相关上下文片段写日志（Documents/banbypass.log）。
 // 不联网、不动服务器、不改存档。
 
 #import <Foundation/Foundation.h>
@@ -21,6 +29,10 @@
 #import <time.h>
 #import <string.h>
 #import <ctype.h>
+#import <signal.h>
+#import <fcntl.h>
+#import <execinfo.h>
+#import <dlfcn.h>
 
 #define BB_APPID      @"tt818df7301e82d58b02"
 #define BB_ORIG_MD5   @"b8a46180db299ab2600d77aa5ba05fe2"
@@ -43,12 +55,81 @@ static NSString *gBBLastRead = @"-";
 static NSString *gBBLastBig = @"-";
 static NSString *gBBLastSig = @"-";
 static NSString *gBBLastDecM = @"-";
+static NSString *gBBLastPatch = @"-";
 static int gBBReplaced = 0, gBBReplFail = 0, gBBMemPatch = 0, gBBHookOK = 0;
 static int gBBDecN = 0, gBBReadN = 0, gBBFoundPkg = 0;
+static int gBBGmSkip = 0, gBBOpSkip = 0;
 static time_t gBBCtorTime = 0;
 static UIWindow *gBBWin = nil;
 static UILabel *gBBLabel = nil;
+static char gBBCrashPath[600];
 
+// ---------------- 崩溃捕获 ----------------
+static void BBWriteRaw(const char *buf, int n) {
+    if (!gBBCrashPath[0] || n <= 0) return;
+    int fd = open(gBBCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        ssize_t w = write(fd, buf, (size_t)n);
+        (void)w;
+        close(fd);
+    }
+}
+
+static void BBSigHandler(int sig, siginfo_t *info, void *ucontext) {
+    char buf[4096];
+    int n = 0;
+    n += snprintf(buf + n, sizeof(buf) - (size_t)n,
+                  "\n=== CRASH sig=%d addr=%p pid=%d ===\n", sig, info ? info->si_addr : NULL, getpid());
+    void *bt[40];
+    int cnt = backtrace(bt, 40);
+    for (int i = 0; i < cnt && n < 3800; i++) {
+        Dl_info di;
+        memset(&di, 0, sizeof(di));
+        const char *name = "?";
+        unsigned long off = 0;
+        if (dladdr(bt[i], &di) && di.dli_fname) {
+            const char *slash = strrchr(di.dli_fname, '/');
+            name = slash ? slash + 1 : di.dli_fname;
+            off = (unsigned long)((uintptr_t)bt[i] - (uintptr_t)di.dli_fbase);
+        }
+        n += snprintf(buf + n, sizeof(buf) - (size_t)n, "#%02d %s+0x%lx\n", i, name, off);
+    }
+    BBWriteRaw(buf, n);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void BBUncaughtHandler(NSException *e) {
+    @try {
+        NSString *s = [NSString stringWithFormat:@"\n=== EXC %@: %@\n%@\n", e.name, e.reason, e.callStackSymbols];
+        NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+        if (d.length < 3500) BBWriteRaw((const char *)d.bytes, (int)d.length);
+    } @catch (NSException *x) { }
+}
+
+static char gBBAltStack[65536];
+
+static void BBInstallCrashHandler(void) {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = gBBAltStack;
+    ss.ss_size = sizeof(gBBAltStack);
+    ss.ss_flags = 0;
+    sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = BBSigHandler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+    NSSetUncaughtExceptionHandler(&BBUncaughtHandler);
+}
+
+// ---------------- 基础工具 ----------------
 static void BBLog(NSString *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -116,104 +197,185 @@ static NSString *BBMD5Hex(NSData *d) {
     return s;
 }
 
-static BOOL BBReplaceEqualAll(NSMutableData *md, const void *fromB, NSUInteger flen, const void *toB, NSUInteger tlen) {
-    if (flen == 0 || flen != tlen) return NO;
-    BOOL any = NO;
-    NSRange search = NSMakeRange(0, md.length);
-    for (int guard = 0; guard < 8; guard++) {
-        NSRange r = [md rangeOfData:[NSData dataWithBytes:fromB length:flen] options:0 range:search];
-        if (r.location == NSNotFound) break;
-        memcpy((uint8_t *)md.mutableBytes + r.location, toB, tlen);
-        any = YES;
-        NSUInteger next = r.location + tlen;
-        if (next >= md.length) break;
-        search = NSMakeRange(next, md.length - next);
+// ---------------- JS 严格等长补丁 ----------------
+static NSString *BBSanitize(const uint8_t *p, NSUInteger len) {
+    if (len > 220) len = 220;
+    char tmp[224];
+    for (NSUInteger i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        tmp[i] = (c >= 32 && c < 127) ? (char)c : ' ';
     }
-    return any;
+    tmp[len] = 0;
+    return [NSString stringWithUTF8String:tmp];
 }
 
-// 从 openPos（指向 '{'）开始做括号配对，返回匹配的 '}' 下标；失败返回 NSNotFound
-static NSUInteger BBMatchBrace(const uint8_t *p, NSUInteger n, NSUInteger openPos) {
-    if (openPos >= n || p[openPos] != '{') return NSNotFound;
-    int depth = 0;
-    NSUInteger lim = openPos + 4096;
-    if (lim > n) lim = n;
-    for (NSUInteger i = openPos; i < lim; i++) {
-        if (p[i] == '{') depth++;
-        else if (p[i] == '}') {
-            depth--;
-            if (depth == 0) return i;
+// 只做一次：把 gmssbo6q / "openid_ban" 的实际上下文写日志，便于按 iOS 真实 JS 适配
+static void BBLogSnipsOnce(const uint8_t *p, NSUInteger n) {
+    static int done = 0;
+    @synchronized (gBBLock) {
+        if (done) return;
+        done = 1;
+    }
+    const char *gm = "gmssbo6q";
+    const char *op = "\"openid_ban\"";
+    NSUInteger gcnt = 0, ocnt = 0;
+    for (NSUInteger i = 0; i + 8 <= n; i++) {
+        if (p[i] == 'g' && memcmp(p + i, gm, 8) == 0) {
+            gcnt++;
+            if (gcnt <= 4) {
+                NSUInteger st = i > 100 ? i - 100 : 0;
+                NSUInteger en = i + 160;
+                if (en > n) en = n;
+                BBLog(@"[snip gmssbo6q#%lu @%lu] %@", (unsigned long)gcnt, (unsigned long)i,
+                      BBSanitize(p + st, en - st));
+            }
+            i += 7;
         }
     }
-    return NSNotFound;
+    for (NSUInteger i = 0; i + 12 <= n; i++) {
+        if (p[i] == '"' && memcmp(p + i, op, 12) == 0) {
+            ocnt++;
+            if (ocnt <= 2) {
+                NSUInteger st = i > 100 ? i - 100 : 0;
+                NSUInteger en = i + 140;
+                if (en > n) en = n;
+                BBLog(@"[snip openid_ban#%lu @%lu] %@", (unsigned long)ocnt, (unsigned long)i,
+                      BBSanitize(p + st, en - st));
+            }
+            i += 11;
+        }
+    }
+    BBLog(@"[snip] total gmssbo6q=%lu openid_ban=%lu", (unsigned long)gcnt, (unsigned long)ocnt);
 }
 
-// 找 gmssbo6q 的函数定义体 '{' 位置（要求 gmssbo6q =/: function ( ... ) { ），找不到返回 -1
-static NSInteger BBFindGmssDefBody(const uint8_t *p, NSUInteger n) {
+// 找 gmssbo6q 的定义并验证函数体是「简单体」：不含引号、模板、注释。
+// 成功返回 '{' 下标并写出匹配的 '}' 下标；失败返回 -1。
+static NSInteger BBSafeGmDef(const uint8_t *p, NSUInteger n, NSUInteger *outClose) {
     const char *needle = "gmssbo6q";
-    NSUInteger nl = 8;
-    for (NSUInteger i = 0; i + nl < n; i++) {
+    for (NSUInteger i = 0; i + 16 < n; i++) {
         if (p[i] != 'g') continue;
-        if (memcmp(p + i, needle, nl) != 0) continue;
-        NSUInteger j = i + nl;
+        if (memcmp(p + i, needle, 8) != 0) continue;
+        NSUInteger j = i + 8;
         while (j < n && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n' || p[j] == '\r')) j++;
         if (j < n && (p[j] == '=' || p[j] == ':')) j++;
         else continue;
         while (j < n && (p[j] == ' ' || p[j] == '\t')) j++;
-        if (j + 8 > n || memcmp(p + j, "function", 8) != 0) continue;
+        if (j + 8 >= n || memcmp(p + j, "function", 8) != 0) continue;
         j += 8;
         while (j < n && (p[j] == ' ' || p[j] == '\t')) j++;
         if (j >= n || p[j] != '(') continue;
         NSUInteger k = j + 1;
-        while (k < n && k < j + 80 && p[k] != ')') k++;
+        while (k < n && k < j + 80 && p[k] != ')') {
+            uint8_t c = p[k];
+            if (!(isalnum(c) || c == '_' || c == '$' || c == ',' || c == ' ')) break;
+            k++;
+        }
         if (k >= n || p[k] != ')') continue;
         k++;
         while (k < n && (p[k] == ' ' || p[k] == '\t' || p[k] == '\n' || p[k] == '\r')) k++;
-        if (k < n && p[k] == '{') return (NSInteger)k;
+        if (k >= n || p[k] != '{') continue;
+        NSUInteger open = k;
+        int depth = 0;
+        NSUInteger lim = open + 2048;
+        if (lim > n) lim = n;
+        BOOL safe = YES, found = NO;
+        NSUInteger close = 0;
+        for (NSUInteger x = open; x < lim; x++) {
+            uint8_t c = p[x];
+            if (c == '"' || c == '\'' || c == '`') { safe = NO; break; }
+            if (c == '/' && x + 1 < lim && (p[x + 1] == '/' || p[x + 1] == '*')) { safe = NO; break; }
+            if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) { close = x; found = YES; break; }
+            }
+        }
+        if (!safe || !found) {
+            gBBGmSkip++;
+            NSUInteger st = i > 60 ? i - 60 : 0;
+            NSUInteger en = i + 200;
+            if (en > n) en = n;
+            @synchronized (gBBLock) {
+                gBBLastPatch = [NSString stringWithFormat:@"gm skip(safe=%d found=%d) %@", safe, found, BBSanitize(p + st, en - st)];
+            }
+            BBLog(@"[gm] 定义体非简单体，跳过改写: %@", BBSanitize(p + st, en - st));
+            continue;
+        }
+        if (outClose) *outClose = close;
+        return (NSInteger)open;
     }
     return -1;
 }
 
-// 在内存里对 JS 明文打两处等长补丁；有改动返回新 NSData（同长度），否则返回 nil
-static NSData *BBPatchJSData(id dataObj) {
+// 只替换处于比较表达式里的 "openid_ban"，等长改成 !0/*bbbbbb*/
+static BOOL BBReplaceOpenidBan(NSMutableData *md) {
+    uint8_t *q = (uint8_t *)md.mutableBytes;
+    NSUInteger n = md.length;
+    BOOL any = NO;
+    for (NSUInteger i = 0; i + 12 <= n; i++) {
+        if (q[i] != '"') continue;
+        if (memcmp(q + i, "\"openid_ban\"", 12) != 0) continue;
+        NSUInteger j = i + 12;
+        while (j < n && (q[j] == ' ' || q[j] == '\t')) j++;
+        BOOL cmpAfter = (j < n && (q[j] == '!' || q[j] == '='));
+        BOOL cmpBefore = NO;
+        if (i >= 2) {
+            if ((q[i - 2] == '=' && q[i - 1] == '=') || (q[i - 2] == '=' && q[i - 1] == '!') ||
+                (q[i - 2] == '!' && q[i - 1] == '=')) cmpBefore = YES;
+        }
+        if (!cmpAfter && !cmpBefore) { gBBOpSkip++; continue; }
+        memcpy(q + i, "!0/*bbbbbb*/", 12);
+        any = YES;
+        i += 11;
+    }
+    return any;
+}
+
+// 对 JS 明文做严格等长补丁；返回新的 NSMutableData（有改动）或 nil。
+static NSData *BBPatchJSData(id dataObj, int *didGmOut, int *didOpOut) {
+    if (didGmOut) *didGmOut = 0;
+    if (didOpOut) *didOpOut = 0;
     if (!BBObjOK(dataObj)) return nil;
     if (![dataObj isKindOfClass:[NSData class]]) return nil;
     NSData *in = (NSData *)dataObj;
-    if (in.length < 200 || in.length > 40 * 1024 * 1024) return nil;
-    const uint8_t *p = in.bytes;
     NSUInteger n = in.length;
-    BOOL hasGmAny = BBMemmem(p, n, "gmssbo6q", 8) != NULL;
+    if (n < 200 || n > 40 * 1024 * 1024) return nil;
+    const uint8_t *p = in.bytes;
+    BOOL hasGm = BBMemmem(p, n, "gmssbo6q", 8) != NULL;
     BOOL hasOp = BBMemmem(p, n, "\"openid_ban\"", 12) != NULL;
-    if (!hasGmAny && !hasOp) return nil;
+    if (!hasGm && !hasOp) return nil;
 
-    NSInteger gmBody = hasGmAny ? BBFindGmssDefBody(p, n) : -1;
-    if (gmBody < 0 && !hasOp) return nil;
+    BBLogSnipsOnce(p, n);
 
     NSMutableData *md = [in mutableCopy];
     BOOL didGm = NO, didOp = NO;
 
-    if (gmBody >= 0) {
-        NSUInteger open = (NSUInteger)gmBody;
-        NSUInteger close = BBMatchBrace(md.bytes, md.length, open);
-        if (close != NSNotFound && close > open + 1) {
-            NSUInteger innerLen = close - open - 1;
-            if (innerLen >= 7) {
+    if (hasGm) {
+        NSUInteger close = 0;
+        NSInteger open = BBSafeGmDef((const uint8_t *)md.bytes, md.length, &close);
+        if (open >= 0 && close != NSNotFound && close > (NSUInteger)open + 1) {
+            NSUInteger inner = close - (NSUInteger)open - 1;
+            if (inner >= 7) {
                 uint8_t *q = (uint8_t *)md.mutableBytes;
-                memcpy(q + open + 1, "return;", 7);
-                memset(q + open + 8, ' ', innerLen - 7);
+                memcpy(q + (NSUInteger)open + 1, "return;", 7);
+                memset(q + (NSUInteger)open + 8, ' ', inner - 7);
                 didGm = YES;
             }
         }
     }
-    if (hasOp) {
-        didOp = BBReplaceEqualAll(md, "\"openid_ban\"", 12, "!0/*xxxxxx*/", 12);
-    }
+    if (hasOp) didOp = BBReplaceOpenidBan(md);
     if (!didGm && !didOp) return nil;
 
+    if (didGmOut) *didGmOut = didGm;
+    if (didOpOut) *didOpOut = didOp;
     gBBMemPatch++;
-    BBLog(@"★ 内存补丁 JS 成功 (gmssbo6q=%d openid_ban=%d len=%lu)",
-          didGm, didOp, (unsigned long)in.length);
-    return [md copy];
+    @synchronized (gBBLock) {
+        gBBLastPatch = [NSString stringWithFormat:@"gm=%d op=%d n=%lu", didGm, didOp, (unsigned long)n];
+    }
+    if (gBBMemPatch <= 6) {
+        BBLog(@"★ 内存补丁 JS 成功 (gmssbo6q=%d openid_ban=%d len=%lu)", didGm, didOp, (unsigned long)n);
+    }
+    return md;
 }
 
 static BOOL BBWriteInPlace(NSString *path, NSData *data) {
@@ -253,7 +415,7 @@ static NSString *BBBlockSignature(id blk) {
     @try {
         struct BBBlockLayout *b = (struct BBBlockLayout *)(__bridge void *)blk;
         if (!b->descriptor) return nil;
-        if (!(b->flags & (1 << 30))) return nil;         // BLOCK_HAS_SIGNATURE
+        if (!(b->flags & (1 << 30))) return nil;
         const char *s = b->descriptor->signature;
         if (!s) return nil;
         return [NSString stringWithUTF8String:s];
@@ -261,54 +423,77 @@ static NSString *BBBlockSignature(id blk) {
     return nil;
 }
 
-// 解析 block 签名，返回 objMask（bit i=1 表示第 i 个参数是对象）；解析失败返回 -1
-static int BBSigObjMask(NSString *sig, int *outArgc) {
-    if (!sig) return -1;
+// 仅当：返回 void、self 为 @?、全部参数都是对象、参数个数 1~3 时返回 YES 并写出参数个数
+static BOOL BBSigAllObjectArgs(NSString *sig, int *outArgc) {
+    if (!sig) return NO;
     const char *s = sig.UTF8String;
     size_t len = strlen(s), i = 0;
     while (i < len && strchr("rnNoORV", s[i])) i++;
-    if (i >= len || s[i] != 'v') return -1;               // 只处理 void 返回
+    if (i >= len || s[i] != 'v') return NO;
     i++;
     while (i < len && isdigit((unsigned char)s[i])) i++;
-    if (i + 1 < len && s[i] == '@' && s[i + 1] == '?') {  // self: @?
-        i += 2;
+    if (i + 1 >= len || s[i] != '@' || s[i + 1] != '?') return NO;
+    i += 2;
+    while (i < len && isdigit((unsigned char)s[i])) i++;
+    int n = 0;
+    while (i < len) {
         while (i < len && isdigit((unsigned char)s[i])) i++;
-    } else return -1;
-    int mask = 0, n = 0;
-    while (i < len && n < 3) {
-        while (i < len && strchr("rnNoORV", s[i])) i++;
         if (i >= len) break;
-        char c = s[i];
-        if (c == '@') {
+        if (s[i] != '@') return NO;
+        i++;
+        if (i < len && s[i] == '"') {
             i++;
-            if (i < len && s[i] == '"') {
-                i++;
-                while (i < len && s[i] != '"') i++;
-                if (i < len) i++;
-            }
-            mask |= (1 << n);
-        } else if (c == '{') {
-            int d = 0;
-            while (i < len) {
-                if (s[i] == '{') d++;
-                else if (s[i] == '}') { d--; if (d == 0) { i++; break; } }
-                i++;
-            }
-        } else if (c == '^') {
-            i++;
-            while (i < len && strchr("rnNoORV", s[i])) i++;
+            while (i < len && s[i] != '"') i++;
             if (i < len) i++;
-            while (i < len && (s[i] == '@' || s[i] == '*')) i++;
-        } else if (c == '?') {
-            return -1;                                   // 函数指针参数，放弃包装
-        } else {
-            i++;
         }
-        while (i < len && isdigit((unsigned char)s[i])) i++;
         n++;
+        if (n > 3) return NO;
     }
+    if (n < 1) return NO;
     if (outArgc) *outArgc = n;
-    return mask;
+    return YES;
+}
+
+// 只对「全部参数都是对象」的 completion block 做对应参数个数的强类型包装
+static id BBWrapCompletionTyped(id orig, int argc) {
+    if (!orig) return orig;
+    if (argc == 1) {
+        void (^w)(id) = ^(id a) {
+            id aa = a;
+            @try {
+                NSData *p = BBPatchJSData(a, NULL, NULL);
+                if (p) aa = p;
+            } @catch (NSException *e) { }
+            ((void (^)(id))orig)(aa);
+        };
+        return [w copy];
+    }
+    if (argc == 2) {
+        void (^w)(id, id) = ^(id a, id b) {
+            id aa = a, bb = b;
+            @try {
+                NSData *p = BBPatchJSData(a, NULL, NULL);
+                if (p) aa = p;
+                else if ((p = BBPatchJSData(b, NULL, NULL))) bb = p;
+            } @catch (NSException *e) { }
+            ((void (^)(id, id))orig)(aa, bb);
+        };
+        return [w copy];
+    }
+    if (argc == 3) {
+        void (^w)(id, id, id) = ^(id a, id b, id c) {
+            id aa = a, bb = b, cc = c;
+            @try {
+                NSData *p = BBPatchJSData(a, NULL, NULL);
+                if (p) aa = p;
+                else if ((p = BBPatchJSData(b, NULL, NULL))) bb = p;
+                else if ((p = BBPatchJSData(c, NULL, NULL))) cc = p;
+            } @catch (NSException *e) { }
+            ((void (^)(id, id, id))orig)(aa, bb, cc);
+        };
+        return [w copy];
+    }
+    return orig;
 }
 
 // ---------------- hooks ----------------
@@ -323,26 +508,8 @@ static void (*gO_aH)(id, SEL, id, id, id) = NULL;
 static void (*gO_adH)(id, SEL, id, BOOL, id, id) = NULL;
 static void (*gO_arH)(id, SEL, id, id, BOOL, id, id) = NULL;
 
-typedef void (^BBBlk3)(id, id, id);
-
-static id BBWrapCompletion(id orig, int mask) {
-    if (!orig || mask < 0) return orig;
-    BBBlk3 w = ^(id a, id b, id c) {
-        id aa = a, bb = b, cc = c;
-        @try {
-            NSData *p;
-            if ((mask & 1) && (p = BBPatchJSData(a))) aa = p;
-            else if ((mask & 2) && (p = BBPatchJSData(b))) bb = p;
-            else if ((mask & 4) && (p = BBPatchJSData(c))) cc = p;
-        } @catch (NSException *e) { }
-        ((BBBlk3)orig)(aa, bb, cc);
-    };
-    return [w copy];
-}
-
 static void BBLogReadPath(id path, NSString *tag) {
     @try {
-        gBBReadN++;
         NSString *p = [path isKindOfClass:[NSString class]] ? (NSString *)path : @"";
         if ([p rangeOfString:@"game"].location != NSNotFound || [p hasSuffix:@".js"]) {
             @synchronized (gBBLock) {
@@ -353,21 +520,29 @@ static void BBLogReadPath(id path, NSString *tag) {
     } @catch (NSException *e) { }
 }
 
-static id BBWrapAsyncCall(id self, SEL _cmd, id blk, NSString *tag, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, int shape) {
-    id useBlk = blk;
+// 异步读取：仅在签名安全时包装 block；否则原样透传
+static id BBSafeWrapBlock(id blk, NSString *tag) {
+    if (!blk) return blk;
     @try {
         NSString *sig = BBBlockSignature(blk);
-        if (sig) {
-            int argc = 0;
-            int mask = BBSigObjMask(sig, &argc);
-            @synchronized (gBBLock) {
-                gBBLastSig = [NSString stringWithFormat:@"%@ %@ m=%d n=%d", tag, sig, mask, argc];
-            }
-            if (mask >= 0) useBlk = BBWrapCompletion(blk, mask);
-        } else {
-            @synchronized (gBBLock) { gBBLastSig = [NSString stringWithFormat:@"%@ sig=nil", tag]; }
+        int argc = 0;
+        BOOL ok = BBSigAllObjectArgs(sig, &argc);
+        @synchronized (gBBLock) {
+            gBBLastSig = [NSString stringWithFormat:@"%@ %@ ok=%d n=%d", tag, sig ?: @"nil", ok, argc];
         }
+        if (ok) return BBWrapCompletionTyped(blk, argc);
     } @catch (NSException *e) { }
+    return blk;
+}
+
+static id BBWrapAsyncCall(id self, SEL _cmd, id blk, NSString *tag,
+                          uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, int shape) {
+    id useBlk = blk;
+    @try {
+        useBlk = BBSafeWrapBlock(blk, tag);
+    } @catch (NSException *e) {
+        useBlk = blk;
+    }
     id o1 = (__bridge id)(void *)a1;
     id o2 = (__bridge id)(void *)a2;
     id o3 = (__bridge id)(void *)a3;
@@ -389,9 +564,9 @@ static id BBFinishRead(id r, id path, NSString *tag) {
             @synchronized (gBBLock) {
                 gBBLastRead = [NSString stringWithFormat:@"%@ %@(%lu)", tag, p.lastPathComponent, (unsigned long)rlen];
             }
-            BBLog(@"[%@] %@ len=%lu", tag, p, (unsigned long)rlen);
+            if (gBBReadN <= 200) BBLog(@"[%@] %@ len=%lu", tag, p, (unsigned long)rlen);
         }
-        NSData *pd = BBPatchJSData(r);
+        NSData *pd = BBPatchJSData(r, NULL, NULL);
         if (pd) {
             @synchronized (gBBLock) {
                 gBBLastRead = [NSString stringWithFormat:@"%@ %@(PATCHED)", tag, p.lastPathComponent];
@@ -405,6 +580,7 @@ static id BBFinishRead(id r, id path, NSString *tag) {
 static id BBH_dec(id self, SEL _cmd, id name, id data) {
     id r = gO_dec ? gO_dec(self, _cmd, name, data) : nil;
     @try {
+        BBCnt(@"dec");
         gBBDecN++;
         NSString *n = [name isKindOfClass:[NSString class]] ? (NSString *)name : @"";
         NSUInteger ilen = [data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0;
@@ -415,7 +591,7 @@ static id BBH_dec(id self, SEL _cmd, id name, id data) {
             }
             BBLog(@"[dec] %@ in=%lu out=%lu", n, (unsigned long)ilen, (unsigned long)olen);
         }
-        NSData *pd = BBPatchJSData(r);
+        NSData *pd = BBPatchJSData(r, NULL, NULL);
         if (pd) return pd;
     } @catch (NSException *e) { }
     return r;
@@ -444,14 +620,34 @@ static void BBH_decM(id self, SEL _cmd, id buf, NSRange rng) {
             gBBLastDecM = [NSString stringWithFormat:@"len=%lu r=%lu,%lu gm=%d op=%d",
                            (unsigned long)d.length, (unsigned long)rng.location, (unsigned long)rng.length, hasGm, hasOp];
         }
-        if (hasGm || hasOp) {
-            BBLog(@"[decM] len=%lu range=%lu,%lu gm=%d op=%d", (unsigned long)d.length,
-                  (unsigned long)rng.location, (unsigned long)rng.length, hasGm, hasOp);
-            NSData *pd = BBPatchJSData(d);
-            if (pd && [buf isKindOfClass:[NSMutableData class]] && pd.length == d.length) {
-                memcpy([(NSMutableData *)buf mutableBytes], pd.bytes, pd.length);
-                @synchronized (gBBLock) { gBBLastDecM = [NSString stringWithFormat:@"★ in-place PATCH len=%lu", (unsigned long)pd.length]; }
-                BBLog(@"★ decM 就地等长补丁成功 len=%lu", (unsigned long)pd.length);
+        BBLog(@"[decM] len=%lu range=%lu,%lu gm=%d op=%d", (unsigned long)d.length,
+              (unsigned long)rng.location, (unsigned long)rng.length, hasGm, hasOp);
+        if ([buf isKindOfClass:[NSMutableData class]]) {
+            // 直接对可变缓冲区做严格等长补丁（不用整段 copy）
+            NSMutableData *md = (NSMutableData *)buf;
+            int didGm = 0, didOp = 0;
+            if (hasGm) {
+                NSUInteger close = 0;
+                NSInteger open = BBSafeGmDef((const uint8_t *)md.bytes, md.length, &close);
+                if (open >= 0 && close != NSNotFound && close > (NSUInteger)open + 1) {
+                    NSUInteger inner = close - (NSUInteger)open - 1;
+                    if (inner >= 7) {
+                        uint8_t *q = (uint8_t *)md.mutableBytes;
+                        memcpy(q + (NSUInteger)open + 1, "return;", 7);
+                        memset(q + (NSUInteger)open + 8, ' ', inner - 7);
+                        didGm = 1;
+                    }
+                }
+            }
+            if (hasOp) didOp = BBReplaceOpenidBan(md) ? 1 : 0;
+            if (didGm || didOp) {
+                gBBMemPatch++;
+                @synchronized (gBBLock) {
+                    gBBLastDecM = [NSString stringWithFormat:@"★ in-place gm=%d op=%d len=%lu",
+                                   didGm, didOp, (unsigned long)md.length];
+                    gBBLastPatch = [NSString stringWithFormat:@"decM gm=%d op=%d n=%lu", didGm, didOp, (unsigned long)md.length];
+                }
+                if (gBBMemPatch <= 6) BBLog(@"★ decM 就地等长补丁 gm=%d op=%d len=%lu", didGm, didOp, (unsigned long)md.length);
             }
         }
     } @catch (NSException *e) { }
@@ -551,8 +747,8 @@ static void BBProcessFile(NSString *full) {
                     if ([cur writeToFile:gBBBackupPath atomically:YES]) BBLog(@"原包已备份 -> %@", gBBBackupPath);
                 }
                 if (BBWriteInPlace(full, gBBPatched)) {
-                    gBBReplaced++;
                     NSString *m2 = BBMD5Hex([NSData dataWithContentsOfFile:full]);
+                    gBBReplaced++;
                     BBLog(@"★ 磁盘替换游戏包成功 -> %@ md5=%@ %@", full, m2,
                           [m2 isEqualToString:BB_PATCH_MD5] ? @"OK" : @"FAIL");
                 } else {
@@ -577,7 +773,7 @@ static void BBProcessFile(NSString *full) {
         if (size > 30 * 1024 * 1024) return;
         NSData *cur = [NSData dataWithContentsOfFile:full options:0 error:nil];
         if (!cur) return;
-        NSData *p = BBPatchJSData(cur);
+        NSData *p = BBPatchJSData(cur, NULL, NULL);
         if (p) {
             if (BBWriteInPlace(full, p)) {
                 gBBReplaced++;
@@ -682,7 +878,7 @@ static void BBScanKnownDirs(void) {
 static NSString *BBSnap(void) {
     @synchronized (gBBLock) {
         NSMutableString *s = [NSMutableString string];
-        [s appendFormat:@"BB v24 pid=%d up=%lds\n", getpid(), (long)(time(NULL) - gBBCtorTime)];
+        [s appendFormat:@"BB v25 pid=%d up=%lds\n", getpid(), (long)(time(NULL) - gBBCtorTime)];
         [s appendString:@"hk "];
         @synchronized (gBBHookStat) {
             NSArray *keys = [gBBHookStat.allKeys sortedArrayUsingSelector:@selector(compare:)];
@@ -693,7 +889,9 @@ static NSString *BBSnap(void) {
          BBCntGet(@"Lrd"), BBCntGet(@"Lgd"), BBCntGet(@"Hrd")];
         [s appendFormat:@"cnt Las=%d Lad=%d Has=%d Had=%d Har=%d\n", BBCntGet(@"Las"), BBCntGet(@"Lad"),
          BBCntGet(@"Has"), BBCntGet(@"Had"), BBCntGet(@"Har")];
-        [s appendFormat:@"dirs=%d pkg=%d rep=%d mem=%d\n", (int)gBBDirs.count, gBBFoundPkg, gBBReplaced, gBBMemPatch];
+        [s appendFormat:@"dirs=%d pkg=%d rep=%d mem=%d skip=%d/%d\n", (int)gBBDirs.count, gBBFoundPkg, gBBReplaced,
+         gBBMemPatch, gBBGmSkip, gBBOpSkip];
+        [s appendFormat:@"patch:%@\n", gBBLastPatch];
         [s appendFormat:@"dec:%@\n", gBBLastDec];
         [s appendFormat:@"rd:%@\n", gBBLastRead];
         [s appendFormat:@"sig:%@\n", gBBLastSig];
@@ -727,7 +925,7 @@ static void BBOverlayCreate(void) {
         vc.view.backgroundColor = [UIColor clearColor];
         vc.view.userInteractionEnabled = NO;
         w.rootViewController = vc;
-        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(3, 44, f.size.width - 6, 240)];
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(3, 44, f.size.width - 6, 290)];
         l.numberOfLines = 0;
         l.lineBreakMode = NSLineBreakByCharWrapping;
         if (@available(iOS 13.0, *)) l.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightMedium];
@@ -781,10 +979,13 @@ __attribute__((constructor)) static void BBInit(void) {
         gBBCnt = [NSMutableDictionary dictionary];
         gBBLogPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/banbypass.log"];
         gBBBackupPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/banbypass_orig_b8a4618.pkg"];
+        NSString *crashLog = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/banbypass_crash.log"];
+        strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
+        BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
         NSString *rp = [b pathForResource:@"b8a4618_fix" ofType:@"pkg"];
         gBBPatched = [NSData dataWithContentsOfFile:rp options:0 error:nil];
-        BBLog(@"==== BanBypass v24 loaded: pid=%d bundle=%@ ver=%@/%@ res=%@ bytes=%lu ====",
+        BBLog(@"==== BanBypass v25 loaded: pid=%d bundle=%@ ver=%@/%@ res=%@ bytes=%lu ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"],
