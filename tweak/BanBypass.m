@@ -92,6 +92,17 @@ static int BBCntGet(NSString *tag) {
     @synchronized (gBBCnt) { return [gBBCnt[tag] intValue]; }
 }
 
+static const void *BBMemmem(const void *hay, size_t hlen, const void *nee, size_t nlen) {
+    if (!hay || !nee || nlen == 0 || hlen < nlen) return NULL;
+    const uint8_t *h = (const uint8_t *)hay;
+    const uint8_t *nd = (const uint8_t *)nee;
+    size_t lim = hlen - nlen + 1;
+    for (size_t i = 0; i < lim; i++) {
+        if (h[i] == nd[0] && memcmp(h + i, nd, nlen) == 0) return h + i;
+    }
+    return NULL;
+}
+
 static BOOL BBObjOK(id o) {
     uintptr_t p = (uintptr_t)(__bridge void *)o;
     return p >= 0x10000 && (p & 7) == 0;
@@ -171,8 +182,8 @@ static NSData *BBPatchJSData(id dataObj) {
     if (in.length < 200 || in.length > 40 * 1024 * 1024) return nil;
     const uint8_t *p = in.bytes;
     NSUInteger n = in.length;
-    BOOL hasGmAny = memmem(p, n, "gmssbo6q", 8) != NULL;
-    BOOL hasOp = memmem(p, n, "\"openid_ban\"", 12) != NULL;
+    BOOL hasGmAny = BBMemmem(p, n, "gmssbo6q", 8) != NULL;
+    BOOL hasOp = BBMemmem(p, n, "\"openid_ban\"", 12) != NULL;
     if (!hasGmAny && !hasOp) return nil;
 
     NSInteger gmBody = hasGmAny ? BBFindGmssDefBody(p, n) : -1;
@@ -342,7 +353,7 @@ static void BBLogReadPath(id path, NSString *tag) {
     } @catch (NSException *e) { }
 }
 
-static id BBWrapAsyncCall(id self, SEL _cmd, id blk, NSString *tag, void (*orig)(id, SEL, id, id, id), id a1, id a2, id a3, id a4, id a5, int shape) {
+static id BBWrapAsyncCall(id self, SEL _cmd, id blk, NSString *tag, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, int shape) {
     id useBlk = blk;
     @try {
         NSString *sig = BBBlockSignature(blk);
@@ -357,12 +368,15 @@ static id BBWrapAsyncCall(id self, SEL _cmd, id blk, NSString *tag, void (*orig)
             @synchronized (gBBLock) { gBBLastSig = [NSString stringWithFormat:@"%@ sig=nil", tag]; }
         }
     } @catch (NSException *e) { }
-    if (shape == 0) { if (gO_aL) gO_aL(self, _cmd, a1, a2, useBlk); }
-    else if (shape == 1) { if (gO_adL) gO_adL(self, _cmd, a1, (BOOL)(uintptr_t)a2, a3, useBlk); }
-    else if (shape == 2) { if (gO_aH) gO_aH(self, _cmd, a1, a2, useBlk); }
-    else if (shape == 3) { if (gO_adH) gO_adH(self, _cmd, a1, (BOOL)(uintptr_t)a2, a3, useBlk); }
-    else if (shape == 4) { if (gO_arH) gO_arH(self, _cmd, a1, a2, (BOOL)(uintptr_t)a3, a4, useBlk); }
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)orig;
+    id o1 = (__bridge id)(void *)a1;
+    id o2 = (__bridge id)(void *)a2;
+    id o3 = (__bridge id)(void *)a3;
+    id o4 = (__bridge id)(void *)a4;
+    if (shape == 0) { if (gO_aL) gO_aL(self, _cmd, o1, o2, useBlk); }
+    else if (shape == 1) { if (gO_adL) gO_adL(self, _cmd, o1, (BOOL)a2, o3, useBlk); }
+    else if (shape == 2) { if (gO_aH) gO_aH(self, _cmd, o1, o2, useBlk); }
+    else if (shape == 3) { if (gO_adH) gO_adH(self, _cmd, o1, (BOOL)a2, o3, useBlk); }
+    else if (shape == 4) { if (gO_arH) gO_arH(self, _cmd, o1, o2, (BOOL)a3, o4, useBlk); }
     return nil;
 }
 
@@ -414,8 +428,8 @@ static void BBH_decM(id self, SEL _cmd, id buf, NSRange rng) {
         if (!BBObjOK(buf)) return;
         if (![buf isKindOfClass:[NSData class]]) return;
         NSData *d = (NSData *)buf;
-        BOOL hasGm = d.length >= 8 && memmem(d.bytes, d.length, "gmssbo6q", 8) != NULL;
-        BOOL hasOp = d.length >= 12 && memmem(d.bytes, d.length, "\"openid_ban\"", 12) != NULL;
+        BOOL hasGm = d.length >= 8 && BBMemmem(d.bytes, d.length, "gmssbo6q", 8) != NULL;
+        BOOL hasOp = d.length >= 12 && BBMemmem(d.bytes, d.length, "\"openid_ban\"", 12) != NULL;
         if (!hasGm && !hasOp) {
             static int quiet = 0;
             if (++quiet % 25 == 1) {
@@ -460,23 +474,23 @@ static id BBH_gdL(id self, SEL _cmd, id path, unsigned long long off, unsigned l
 
 static void BBH_aL(id self, SEL _cmd, id path, id q, id blk) {
     BBCnt(@"Las"); BBLogReadPath(path, @"Las");
-    BBWrapAsyncCall(self, _cmd, blk, @"Las", NULL, path, q, nil, nil, nil, 0);
+    BBWrapAsyncCall(self, _cmd, blk, @"Las", (uintptr_t)(__bridge void *)path, (uintptr_t)(__bridge void *)q, 0, 0, 0);
 }
 static void BBH_adL(id self, SEL _cmd, id path, BOOL sync, id q, id blk) {
     BBCnt(@"Lad"); BBLogReadPath(path, @"Lad");
-    BBWrapAsyncCall(self, _cmd, blk, @"Lad", NULL, path, (id)(uintptr_t)sync, q, nil, nil, 1);
+    BBWrapAsyncCall(self, _cmd, blk, @"Lad", (uintptr_t)(__bridge void *)path, (uintptr_t)sync, (uintptr_t)(__bridge void *)q, 0, 1);
 }
 static void BBH_aH(id self, SEL _cmd, id path, id q, id blk) {
     BBCnt(@"Has"); BBLogReadPath(path, @"Has");
-    BBWrapAsyncCall(self, _cmd, blk, @"Has", NULL, path, q, nil, nil, nil, 2);
+    BBWrapAsyncCall(self, _cmd, blk, @"Has", (uintptr_t)(__bridge void *)path, (uintptr_t)(__bridge void *)q, 0, 0, 2);
 }
 static void BBH_adH(id self, SEL _cmd, id path, BOOL sync, id q, id blk) {
     BBCnt(@"Had"); BBLogReadPath(path, @"Had");
-    BBWrapAsyncCall(self, _cmd, blk, @"Had", NULL, path, (id)(uintptr_t)sync, q, nil, nil, 3);
+    BBWrapAsyncCall(self, _cmd, blk, @"Had", (uintptr_t)(__bridge void *)path, (uintptr_t)sync, (uintptr_t)(__bridge void *)q, 0, 3);
 }
 static void BBH_arH(id self, SEL _cmd, id rpath, id pagePath, BOOL sync, id q, id blk) {
     BBCnt(@"Har"); BBLogReadPath(rpath, @"HarR"); BBLogReadPath(pagePath, @"HarP");
-    BBWrapAsyncCall(self, _cmd, blk, @"Har", NULL, rpath, pagePath, (id)(uintptr_t)sync, q, nil, 4);
+    BBWrapAsyncCall(self, _cmd, blk, @"Har", (uintptr_t)(__bridge void *)rpath, (uintptr_t)(__bridge void *)pagePath, (uintptr_t)sync, (uintptr_t)(__bridge void *)q, 4);
 }
 
 static BOOL BBHookOne(const char *clsName, const char *selName, IMP hook, void **origOut, const char *tag) {
