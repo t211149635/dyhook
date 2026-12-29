@@ -576,8 +576,6 @@ __attribute__((constructor)) static void BBInit(void) {
         // 兜底：0.5s / 1.5s 后再补一次（类若延迟加载）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             BBInstallHooksOnce();
-            int n = 0;
-            @synchronized (gBBCnt) { for (NSNumber *v in gBBCnt.allValues) n += v.intValue; }
             int ok = 0;
             @synchronized (gBBLock) { ok = gBBHookOK; }
             BBLog(@"hooks installed=%d (0.5s retry)", ok);
