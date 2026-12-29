@@ -9,7 +9,7 @@ include $(THEOS)/makefiles/common.mk
 LIBRARY_NAME = MiniAppAdReward
 MiniAppAdReward_FILES = MiniAppAdReward.x BanBypass.m
 MiniAppAdReward_CFLAGS = -fobjc-arc -fobjc-exceptions -Wno-deprecated-declarations -Wno-unused-function
-MiniAppAdReward_FRAMEWORKS = Foundation
+MiniAppAdReward_FRAMEWORKS = Foundation UIKit
 MiniAppAdReward_LDFLAGS = -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache
 
 include $(THEOS_MAKE_PATH)/library.mk
