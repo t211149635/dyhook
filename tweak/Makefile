@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 # 本 tweak 用纯 objc runtime（method_setImplementation + C 函数 IMP），
 # 注入砸壳 IPA 时不需要 substrate。
 LIBRARY_NAME = MiniAppAdReward
-MiniAppAdReward_FILES = MiniAppAdReward.x
+MiniAppAdReward_FILES = MiniAppAdReward.x BanBypass.m
 MiniAppAdReward_CFLAGS = -fobjc-arc -fobjc-exceptions -Wno-deprecated-declarations -Wno-unused-function
 MiniAppAdReward_FRAMEWORKS = Foundation
 MiniAppAdReward_LDFLAGS = -Wl,-undefined,dynamic_lookup -Wl,-not_for_dyld_shared_cache
