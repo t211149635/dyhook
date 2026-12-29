@@ -1,26 +1,29 @@
-// BanBypass.m v25 — 《守了个桥》(appid tt818df7301e82d58b02) 封禁弹窗屏蔽（iOS 注入版）
+// BanBypass.m v26 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02) 诊断版（只观察，不改任何数据）
 //
-// 历史：
-//   v21 只做沙盒磁盘扫描替换（真机未生效）；
-//   v22 加 hook + 扫描，真机仍弹窗；
-//   v23 加诊断浮层，真机定位到：dylib 已加载、9 个 hook 全 OK、沙盒无 .pkg；但一进游戏整个 App 闪退；
-//   v24 修正 gmssbo6q 定位 + block 签名判断，但真机点开游戏仍闪退。
+// 真机反馈汇总：
+//   v21/v22 装后进游戏仍弹窗（未见生效）；
+//   v23/v24/v25 一进游戏整个 App 闪退；
+//   v25 截图（进游戏前）：hk 全部 OK，但 cnt 全 0，dirs=2 pkg=0，沙盒大文件只有 template.js；
+//   → 说明：① 封禁弹窗在 iOS 上的加载路径/JS 内容还没摸清；② 闪退可能是 v23+ 的改写/包装导致，
+//            也可能是 overlay / 后台扫描 / 多开环境引起，需要用「不做任何修改」的版本二分定位。
 //
-// v25 目标：先保证「绝不闪退」，同时继续屏蔽弹窗：
-//   1) 彻底去掉通用启发式 JS 改写（v23/v24 的括号配对/全局字符串替换可能把 iOS 真实 JS 改出语法错误 → 宿主崩溃）：
-//      - gmssbo6q 只接受「简单函数体」：定义形如 gmssbo6q=function(...){简单体}，且体内不含引号/模板/注释才改写；
-//        函数体整体等长替换为 "return;" + 空格。任何可疑情况跳过改写，并把实际源码片段写入日志。
-//      - "openid_ban" 只替换处于比较表达式里的字面量（后面是 != / ==，或前面是 == / !=），等长替换为 !0/*bbbbbb*/。
-//   2) 异步读取的 completion block 只在「返回 void、全部参数都是对象、参数 1~3 个」时才用对应参数个数的强类型 wrapper 包装；
-//      其他情况原样透传，不包装。避免 v23 那种乱包 block 导致崩溃。
-//   3) 同步 hook 返回的数据改为 NSMutableData（原实现返回不可变 copy，若下游按可变数据使用可能崩）。
-//   4) 新增崩溃捕获：SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGTRAP + 未捕获 NSError 异常，把调用栈（镜像+偏移）写到
-//      Documents/banbypass_crash.log；方便直接定位崩溃点。
-//   5) 首次见到含 gmssbo6q / "openid_ban" 的 JS 数据时，把相关上下文片段写日志（Documents/banbypass.log）。
-// 不联网、不动服务器、不改存档。
+// v26 原则：**纯观察、零修改**
+//   1) 所有 hook 只计数/记录，绝不改参数、不改返回值、不包装 block、不写磁盘文件；
+//   2) 监控范围扩大到真正的 JS 运行时入口与全部包读取器：
+//      - JS 运行时：BDPRuntime loadScript/tryLoadScript/evaluateScript、BDPJCContext/BDPQJContext
+//        evaluateScript:withSourceURL:、BDPWKGamePage evaluateScript:completion:、5 个 BusinessEngine
+//        evaluateScript:pageID:dest:completion:；
+//      - 解密器：BDPPkgFileDecrypter decryptFileWithName:data: / decryptedMutableData:inRange:、BDPSTTPKGDecrypter decrypt:/headerParse:；
+//      - 包读取器：BDPODRXLoader（含 getDataWithFilePath...）、BDPODRXFileHandle、BDPSingleODRXFileHandle、
+//        BDPODRFileHandle、BDPNativeAppPluginLoader、BDPDynamicPluginLoader、BDPExceptionLoader、BDPPushDebugFileHandle；
+//   3) 一旦任何入口看到含 gmssbo6q / "openid_ban" 的 JS（NSData 或 NSString），把前后上下文片段写日志（[snip ...]），
+//      并把整段 JS 另存到 Documents/bb_captured_game.js（仅首次，方便回传分析 iOS 真实 JS）；
+//   4) 每 2 秒往日志写一行 [stat] 汇总（各 hook 计数 / jsSeen / 最近读到的 game 路径），闪退时看最后一行就能知道走到哪；
+//   5) 崩溃捕获（SIGSEGV/ABRT/BUS/ILL/TRAP + 未捕获异常）写 Documents/banbypass_crash.log（镜像+偏移调用栈）；
+//   6) 去掉 overlay 窗口、去掉后台沙盒扫描、去掉补丁包替换 —— 排除干扰，先确认是否还闪退。
+// 不联网、不动服务器、不改存档、不修改游戏 JS。
 
 #import <Foundation/Foundation.h>
-#import <CommonCrypto/CommonDigest.h>
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
@@ -34,34 +37,17 @@
 #import <execinfo.h>
 #import <dlfcn.h>
 
-#define BB_APPID      @"tt818df7301e82d58b02"
-#define BB_ORIG_MD5   @"b8a46180db299ab2600d77aa5ba05fe2"
-#define BB_PATCH_MD5  @"60311d48ff3b421de7f1b29bc32a12b7"
-#define BB_ORIG_SIZE  10481328UL
-#define BB_JS_SIZE    8943568UL
-
 static NSRecursiveLock *gBBLock = nil;
 static NSString *gBBLogPath = nil;
-static NSString *gBBBackupPath = nil;
-static NSData *gBBPatched = nil;
-static NSMutableArray<NSString *> *gBBDirs = nil;
-static NSMutableSet<NSString *> *gBBLoggedPkg = nil;
-static NSMutableArray<NSString *> *gBBRecent = nil;
-static NSMutableArray<NSString *> *gBBPkgList = nil;
-static NSMutableDictionary<NSString *, NSString *> *gBBHookStat = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gBBCnt = nil;
-static NSString *gBBLastDec = @"-";
-static NSString *gBBLastRead = @"-";
-static NSString *gBBLastBig = @"-";
-static NSString *gBBLastSig = @"-";
-static NSString *gBBLastDecM = @"-";
-static NSString *gBBLastPatch = @"-";
-static int gBBReplaced = 0, gBBReplFail = 0, gBBMemPatch = 0, gBBHookOK = 0;
-static int gBBDecN = 0, gBBReadN = 0, gBBFoundPkg = 0;
-static int gBBGmSkip = 0, gBBOpSkip = 0;
+static NSMutableArray<NSString *> *gBBRecent = nil;
+static NSString *gBBLastRd = @"-";
+static NSString *gBBLastJs = @"-";
+static NSMutableSet<NSString *> *gBBSnipDone = nil;
+static int gBBHookOK = 0;
+static volatile int gBBJsSeen = 0;
+static int gBBJsDumped = 0;
 static time_t gBBCtorTime = 0;
-static UIWindow *gBBWin = nil;
-static UILabel *gBBLabel = nil;
 static char gBBCrashPath[600];
 
 // ---------------- 崩溃捕获 ----------------
@@ -158,10 +144,6 @@ static void BBLog(NSString *fmt, ...) {
     }
 }
 
-static void BBSetHook(NSString *tag, NSString *st) {
-    @synchronized (gBBHookStat) { gBBHookStat[tag] = st; }
-}
-
 static void BBCnt(NSString *tag) {
     @synchronized (gBBCnt) {
         NSNumber *v = gBBCnt[tag];
@@ -186,21 +168,12 @@ static const void *BBMemmem(const void *hay, size_t hlen, const void *nee, size_
 
 static BOOL BBObjOK(id o) {
     uintptr_t p = (uintptr_t)(__bridge void *)o;
-    return p >= 0x10000 && (p & 7) == 0;
+    return p >= 0x10000 && (p & 3) == 0;
 }
 
-static NSString *BBMD5Hex(NSData *d) {
-    unsigned char out[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(d.bytes, (CC_LONG)d.length, out);
-    NSMutableString *s = [NSMutableString stringWithCapacity:32];
-    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [s appendFormat:@"%02x", out[i]];
-    return s;
-}
-
-// ---------------- JS 严格等长补丁 ----------------
 static NSString *BBSanitize(const uint8_t *p, NSUInteger len) {
-    if (len > 220) len = 220;
-    char tmp[224];
+    if (len > 260) len = 260;
+    char tmp[264];
     for (NSUInteger i = 0; i < len; i++) {
         uint8_t c = p[i];
         tmp[i] = (c >= 32 && c < 127) ? (char)c : ' ';
@@ -209,817 +182,408 @@ static NSString *BBSanitize(const uint8_t *p, NSUInteger len) {
     return [NSString stringWithUTF8String:tmp];
 }
 
-// 只做一次：把 gmssbo6q / "openid_ban" 的实际上下文写日志，便于按 iOS 真实 JS 适配
-static void BBLogSnipsOnce(const uint8_t *p, NSUInteger n) {
-    static int done = 0;
-    @synchronized (gBBLock) {
-        if (done) return;
-        done = 1;
+// ---------------- JS 识别 / 片段日志 / 落盘 ----------------
+static BOOL BBDataHasJS(const uint8_t *p, NSUInteger n) {
+    if (!p || n < 16) return NO;
+    return (BBMemmem(p, n, "gmssbo6q", 8) != NULL) ||
+           (BBMemmem(p, n, "\"openid_ban\"", 12) != NULL);
+}
+
+// obj 为 NSString / NSData 时返回其字节与长度
+static BOOL BBGetBytes(id obj, const uint8_t **outP, NSUInteger *outN) {
+    if (!BBObjOK(obj)) return NO;
+    if ([obj isKindOfClass:[NSData class]]) {
+        NSData *d = (NSData *)obj;
+        *outP = (const uint8_t *)d.bytes;
+        *outN = d.length;
+        return *outP != NULL;
     }
-    const char *gm = "gmssbo6q";
-    const char *op = "\"openid_ban\"";
+    if ([obj isKindOfClass:[NSString class]]) {
+        NSString *s = (NSString *)obj;
+        if (s.length < 16 || s.length > 40 * 1024 * 1024) return NO;
+        const char *u = s.UTF8String;
+        if (!u) return NO;
+        *outP = (const uint8_t *)u;
+        *outN = strlen(u);
+        return *outN >= 16;
+    }
+    return NO;
+}
+
+static void BBLogSnipsOnce(NSString *tag, const uint8_t *p, NSUInteger n) {
+    NSString *key = tag ?: @"?";
+    @synchronized (gBBLock) {
+        if ([gBBSnipDone containsObject:key]) return;
+        [gBBSnipDone addObject:key];
+    }
     NSUInteger gcnt = 0, ocnt = 0;
-    for (NSUInteger i = 0; i + 8 <= n; i++) {
-        if (p[i] == 'g' && memcmp(p + i, gm, 8) == 0) {
+    NSMutableString *gpart = [NSMutableString string];
+    NSMutableString *opart = [NSMutableString string];
+    for (NSUInteger i = 0; i + 8 <= n && gcnt < 6; i++) {
+        if (p[i] == 'g' && memcmp(p + i, "gmssbo6q", 8) == 0) {
             gcnt++;
-            if (gcnt <= 4) {
-                NSUInteger st = i > 100 ? i - 100 : 0;
-                NSUInteger en = i + 160;
-                if (en > n) en = n;
-                BBLog(@"[snip gmssbo6q#%lu @%lu] %@", (unsigned long)gcnt, (unsigned long)i,
-                      BBSanitize(p + st, en - st));
-            }
+            NSUInteger st = i > 110 ? i - 110 : 0;
+            NSUInteger en = i + 180;
+            if (en > n) en = n;
+            [gpart appendFormat:@"\n  #%lu@%lu: %@", (unsigned long)gcnt, (unsigned long)i, BBSanitize(p + st, en - st)];
             i += 7;
         }
     }
-    for (NSUInteger i = 0; i + 12 <= n; i++) {
-        if (p[i] == '"' && memcmp(p + i, op, 12) == 0) {
+    for (NSUInteger i = 0; i + 12 <= n && ocnt < 3; i++) {
+        if (p[i] == '"' && memcmp(p + i, "\"openid_ban\"", 12) == 0) {
             ocnt++;
-            if (ocnt <= 2) {
-                NSUInteger st = i > 100 ? i - 100 : 0;
-                NSUInteger en = i + 140;
-                if (en > n) en = n;
-                BBLog(@"[snip openid_ban#%lu @%lu] %@", (unsigned long)ocnt, (unsigned long)i,
-                      BBSanitize(p + st, en - st));
-            }
+            NSUInteger st = i > 110 ? i - 110 : 0;
+            NSUInteger en = i + 140;
+            if (en > n) en = n;
+            [opart appendFormat:@"\n  #%lu@%lu: %@", (unsigned long)ocnt, (unsigned long)i, BBSanitize(p + st, en - st)];
             i += 11;
         }
     }
-    BBLog(@"[snip] total gmssbo6q=%lu openid_ban=%lu", (unsigned long)gcnt, (unsigned long)ocnt);
+    if (gcnt || ocnt) {
+        BBLog(@"[snip %@] len=%lu gmssbo6q=%lu openid_ban=%lu%@%@",
+              tag ?: @"?", (unsigned long)n, (unsigned long)gcnt, (unsigned long)ocnt, gpart, opart);
+    }
 }
 
-// 找 gmssbo6q 的定义并验证函数体是「简单体」：不含引号、模板、注释。
-// 成功返回 '{' 下标并写出匹配的 '}' 下标；失败返回 -1。
-static NSInteger BBSafeGmDef(const uint8_t *p, NSUInteger n, NSUInteger *outClose) {
-    const char *needle = "gmssbo6q";
-    for (NSUInteger i = 0; i + 16 < n; i++) {
-        if (p[i] != 'g') continue;
-        if (memcmp(p + i, needle, 8) != 0) continue;
-        NSUInteger j = i + 8;
-        while (j < n && (p[j] == ' ' || p[j] == '\t' || p[j] == '\n' || p[j] == '\r')) j++;
-        if (j < n && (p[j] == '=' || p[j] == ':')) j++;
-        else continue;
-        while (j < n && (p[j] == ' ' || p[j] == '\t')) j++;
-        if (j + 8 >= n || memcmp(p + j, "function", 8) != 0) continue;
-        j += 8;
-        while (j < n && (p[j] == ' ' || p[j] == '\t')) j++;
-        if (j >= n || p[j] != '(') continue;
-        NSUInteger k = j + 1;
-        while (k < n && k < j + 80 && p[k] != ')') {
-            uint8_t c = p[k];
-            if (!(isalnum(c) || c == '_' || c == '$' || c == ',' || c == ' ')) break;
-            k++;
-        }
-        if (k >= n || p[k] != ')') continue;
-        k++;
-        while (k < n && (p[k] == ' ' || p[k] == '\t' || p[k] == '\n' || p[k] == '\r')) k++;
-        if (k >= n || p[k] != '{') continue;
-        NSUInteger open = k;
-        int depth = 0;
-        NSUInteger lim = open + 2048;
-        if (lim > n) lim = n;
-        BOOL safe = YES, found = NO;
-        NSUInteger close = 0;
-        for (NSUInteger x = open; x < lim; x++) {
-            uint8_t c = p[x];
-            if (c == '"' || c == '\'' || c == '`') { safe = NO; break; }
-            if (c == '/' && x + 1 < lim && (p[x + 1] == '/' || p[x + 1] == '*')) { safe = NO; break; }
-            if (c == '{') depth++;
-            else if (c == '}') {
-                depth--;
-                if (depth == 0) { close = x; found = YES; break; }
-            }
-        }
-        if (!safe || !found) {
-            gBBGmSkip++;
-            NSUInteger st = i > 60 ? i - 60 : 0;
-            NSUInteger en = i + 200;
-            if (en > n) en = n;
-            @synchronized (gBBLock) {
-                gBBLastPatch = [NSString stringWithFormat:@"gm skip(safe=%d found=%d) %@", safe, found, BBSanitize(p + st, en - st)];
-            }
-            BBLog(@"[gm] 定义体非简单体，跳过改写: %@", BBSanitize(p + st, en - st));
-            continue;
-        }
-        if (outClose) *outClose = close;
-        return (NSInteger)open;
-    }
-    return -1;
-}
-
-// 只替换处于比较表达式里的 "openid_ban"，等长改成 !0/*bbbbbb*/
-static BOOL BBReplaceOpenidBan(NSMutableData *md) {
-    uint8_t *q = (uint8_t *)md.mutableBytes;
-    NSUInteger n = md.length;
-    BOOL any = NO;
-    for (NSUInteger i = 0; i + 12 <= n; i++) {
-        if (q[i] != '"') continue;
-        if (memcmp(q + i, "\"openid_ban\"", 12) != 0) continue;
-        NSUInteger j = i + 12;
-        while (j < n && (q[j] == ' ' || q[j] == '\t')) j++;
-        BOOL cmpAfter = (j < n && (q[j] == '!' || q[j] == '='));
-        BOOL cmpBefore = NO;
-        if (i >= 2) {
-            if ((q[i - 2] == '=' && q[i - 1] == '=') || (q[i - 2] == '=' && q[i - 1] == '!') ||
-                (q[i - 2] == '!' && q[i - 1] == '=')) cmpBefore = YES;
-        }
-        if (!cmpAfter && !cmpBefore) { gBBOpSkip++; continue; }
-        memcpy(q + i, "!0/*bbbbbb*/", 12);
-        any = YES;
-        i += 11;
-    }
-    return any;
-}
-
-// 对 JS 明文做严格等长补丁；返回新的 NSMutableData（有改动）或 nil。
-static NSData *BBPatchJSData(id dataObj, int *didGmOut, int *didOpOut) {
-    if (didGmOut) *didGmOut = 0;
-    if (didOpOut) *didOpOut = 0;
-    if (!BBObjOK(dataObj)) return nil;
-    if (![dataObj isKindOfClass:[NSData class]]) return nil;
-    NSData *in = (NSData *)dataObj;
-    NSUInteger n = in.length;
-    if (n < 200 || n > 40 * 1024 * 1024) return nil;
-    const uint8_t *p = in.bytes;
-    BOOL hasGm = BBMemmem(p, n, "gmssbo6q", 8) != NULL;
-    BOOL hasOp = BBMemmem(p, n, "\"openid_ban\"", 12) != NULL;
-    if (!hasGm && !hasOp) return nil;
-
-    BBLogSnipsOnce(p, n);
-
-    NSMutableData *md = [in mutableCopy];
-    BOOL didGm = NO, didOp = NO;
-
-    if (hasGm) {
-        NSUInteger close = 0;
-        NSInteger open = BBSafeGmDef((const uint8_t *)md.bytes, md.length, &close);
-        if (open >= 0 && close != NSNotFound && close > (NSUInteger)open + 1) {
-            NSUInteger inner = close - (NSUInteger)open - 1;
-            if (inner >= 7) {
-                uint8_t *q = (uint8_t *)md.mutableBytes;
-                memcpy(q + (NSUInteger)open + 1, "return;", 7);
-                memset(q + (NSUInteger)open + 8, ' ', inner - 7);
-                didGm = YES;
-            }
-        }
-    }
-    if (hasOp) didOp = BBReplaceOpenidBan(md);
-    if (!didGm && !didOp) return nil;
-
-    if (didGmOut) *didGmOut = didGm;
-    if (didOpOut) *didOpOut = didOp;
-    gBBMemPatch++;
+// 发现含 JS 的数据：记录片段；首次把整段落盘到 Documents/bb_captured_game.js
+static void BBMaybeCaptureJS(NSString *tag, const uint8_t *p, NSUInteger n) {
+    if (!BBDataHasJS(p, n)) return;
+    gBBJsSeen++;
     @synchronized (gBBLock) {
-        gBBLastPatch = [NSString stringWithFormat:@"gm=%d op=%d n=%lu", didGm, didOp, (unsigned long)n];
+        gBBLastJs = [NSString stringWithFormat:@"%@ len=%lu", tag ?: @"?", (unsigned long)n];
     }
-    if (gBBMemPatch <= 6) {
-        BBLog(@"★ 内存补丁 JS 成功 (gmssbo6q=%d openid_ban=%d len=%lu)", didGm, didOp, (unsigned long)n);
-    }
-    return md;
-}
-
-static BOOL BBWriteInPlace(NSString *path, NSData *data) {
-    NSFileHandle *fh = [NSFileHandle fileHandleForUpdatingAtPath:path];
-    if (!fh) return NO;
-    BOOL ok = NO;
-    @try {
-        [fh seekToFileOffset:0];
-        [fh writeData:data];
-        [fh truncateFileAtOffset:data.length];
-        ok = YES;
-    } @catch (NSException *e) {
-        BBLog(@"write fail %@: %@", path.lastPathComponent, e.reason);
-    }
-    [fh closeFile];
-    return ok;
-}
-
-// ---------------- block 签名解析 ----------------
-struct BBBlockDes {
-    unsigned long reserved;
-    unsigned long size;
-    void (*copy)(void *, const void *);
-    void (*dispose)(const void *);
-    const char *signature;
-};
-struct BBBlockLayout {
-    void *isa;
-    int flags;
-    int reserved;
-    void *invoke;
-    struct BBBlockDes *descriptor;
-};
-
-static NSString *BBBlockSignature(id blk) {
-    if (!BBObjOK(blk)) return nil;
-    @try {
-        struct BBBlockLayout *b = (struct BBBlockLayout *)(__bridge void *)blk;
-        if (!b->descriptor) return nil;
-        if (!(b->flags & (1 << 30))) return nil;
-        const char *s = b->descriptor->signature;
-        if (!s) return nil;
-        return [NSString stringWithUTF8String:s];
-    } @catch (NSException *e) { }
-    return nil;
-}
-
-// 仅当：返回 void、self 为 @?、全部参数都是对象、参数个数 1~3 时返回 YES 并写出参数个数
-static BOOL BBSigAllObjectArgs(NSString *sig, int *outArgc) {
-    if (!sig) return NO;
-    const char *s = sig.UTF8String;
-    size_t len = strlen(s), i = 0;
-    while (i < len && strchr("rnNoORV", s[i])) i++;
-    if (i >= len || s[i] != 'v') return NO;
-    i++;
-    while (i < len && isdigit((unsigned char)s[i])) i++;
-    if (i + 1 >= len || s[i] != '@' || s[i + 1] != '?') return NO;
-    i += 2;
-    while (i < len && isdigit((unsigned char)s[i])) i++;
-    int n = 0;
-    while (i < len) {
-        while (i < len && isdigit((unsigned char)s[i])) i++;
-        if (i >= len) break;
-        if (s[i] != '@') return NO;
-        i++;
-        if (i < len && s[i] == '"') {
-            i++;
-            while (i < len && s[i] != '"') i++;
-            if (i < len) i++;
+    BBLog(@"★ 发现 JS 数据 [%@] len=%lu (jsSeen=%d)", tag ?: @"?", (unsigned long)n, gBBJsSeen);
+    BBLogSnipsOnce(tag, p, n);
+    int doDump = 0;
+    @synchronized (gBBLock) {
+        if (gBBJsDumped < 2 && n > 100000) {
+            doDump = ++gBBJsDumped;
         }
-        n++;
-        if (n > 3) return NO;
     }
-    if (n < 1) return NO;
-    if (outArgc) *outArgc = n;
+    if (doDump) {
+        @try {
+            NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+            NSString *fn = [NSString stringWithFormat:@"bb_captured_game_%d.js", doDump];
+            NSString *path = [dir stringByAppendingPathComponent:fn];
+            NSData *d = [NSData dataWithBytes:p length:n];
+            BOOL ok = [d writeToFile:path atomically:YES];
+            BBLog(@"★ JS 已落盘 -> %@ (%d) ok=%d", fn, doDump, ok);
+        } @catch (NSException *e) { }
+    }
+}
+
+// ---------------- hook 回调公共逻辑 ----------------
+static void BBOnRead(NSString *tag, id path, id r) {
+    BBCnt(tag);
+    @try {
+        NSString *p = [path isKindOfClass:[NSString class]] ? (NSString *)path : @"";
+        NSUInteger rlen = 0;
+        const uint8_t *rb = NULL;
+        NSUInteger rn = 0;
+        if (BBGetBytes(r, &rb, &rn)) { rlen = rn; BBMaybeCaptureJS(tag, rb, rn); }
+        BOOL interesting = ([p rangeOfString:@"game" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [p rangeOfString:@".js" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [p rangeOfString:@"subpackage" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        if (interesting) {
+            @synchronized (gBBLock) {
+                gBBLastRd = [NSString stringWithFormat:@"%@ %@(%lu)", tag, p.lastPathComponent, (unsigned long)rlen];
+            }
+            if (BBCntGet(tag) <= 24) {
+                BBLog(@"[%@] %@ len=%lu cls=%@", tag, p, (unsigned long)rlen, NSStringFromClass([r class]));
+            }
+        }
+    } @catch (NSException *e) { }
+}
+
+static void BBOnReadAsync(NSString *tag, id path) {
+    BBCnt(tag);
+    @try {
+        NSString *p = [path isKindOfClass:[NSString class]] ? (NSString *)path : @"";
+        BOOL interesting = ([p rangeOfString:@"game" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [p rangeOfString:@".js" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                            [p rangeOfString:@"subpackage" options:NSCaseInsensitiveSearch].location != NSNotFound);
+        if (interesting) {
+            @synchronized (gBBLock) {
+                gBBLastRd = [NSString stringWithFormat:@"%@ %@", tag, p.lastPathComponent];
+            }
+            if (BBCntGet(tag) <= 24) BBLog(@"[%@] %@", tag, p);
+        }
+    } @catch (NSException *e) { }
+}
+
+static void BBOnDataResult(NSString *tag, id r) {
+    BBCnt(tag);
+    @try {
+        const uint8_t *rb = NULL;
+        NSUInteger rn = 0;
+        if (BBGetBytes(r, &rb, &rn)) {
+            if (BBCntGet(tag) <= 6) BBLog(@"[%@] data len=%lu cls=%@", tag, (unsigned long)rn, NSStringFromClass([r class]));
+            BBMaybeCaptureJS(tag, rb, rn);
+        }
+    } @catch (NSException *e) { }
+}
+
+static void BBOnScript(NSString *tag, id a, id b) {
+    BBCnt(tag);
+    @try {
+        BOOL hit = NO;
+        const uint8_t *p = NULL;
+        NSUInteger n = 0;
+        if (BBGetBytes(a, &p, &n)) {
+            if (BBDataHasJS(p, n)) { hit = YES; BBMaybeCaptureJS([tag stringByAppendingString:@":src"], p, n); }
+        }
+        if (BBGetBytes(b, &p, &n)) {
+            if (BBDataHasJS(p, n)) { hit = YES; BBMaybeCaptureJS([tag stringByAppendingString:@":file"], p, n); }
+        }
+        int c = BBCntGet(tag);
+        if (hit || c <= 3) {
+            NSUInteger la = 0, lb = 0;
+            const uint8_t *tp = NULL;
+            if (BBGetBytes(a, &tp, &la)) { } else if ([a isKindOfClass:[NSString class]]) la = [(NSString *)a length];
+            if (BBGetBytes(b, &tp, &lb)) { } else if ([b isKindOfClass:[NSString class]]) lb = [(NSString *)b length];
+            BBLog(@"[%@] n=%d a=%@(%lu) b=%@(%lu) hit=%d", tag, c,
+                  NSStringFromClass([a class]), (unsigned long)la,
+                  NSStringFromClass([b class]), (unsigned long)lb, hit);
+        }
+    } @catch (NSException *e) { }
+}
+
+// ---------------- 各类 hooks（全部纯透传） ----------------
+static BOOL BBHookOne(const char *clsName, const char *selName, IMP hook, void **origOut, NSString *tag) {
+    if (*origOut != NULL) return YES;
+    Class c = objc_getClass(clsName);
+    if (!c) return NO;
+    Method m = class_getInstanceMethod(c, sel_registerName(selName));
+    if (!m) return NO;
+    *origOut = (void *)method_setImplementation(m, hook);
+    gBBHookOK++;
     return YES;
 }
 
-// 只对「全部参数都是对象」的 completion block 做对应参数个数的强类型包装
-static id BBWrapCompletionTyped(id orig, int argc) {
-    if (!orig) return orig;
-    if (argc == 1) {
-        void (^w)(id) = ^(id a) {
-            id aa = a;
-            @try {
-                NSData *p = BBPatchJSData(a, NULL, NULL);
-                if (p) aa = p;
-            } @catch (NSException *e) { }
-            ((void (^)(id))orig)(aa);
-        };
-        return [w copy];
-    }
-    if (argc == 2) {
-        void (^w)(id, id) = ^(id a, id b) {
-            id aa = a, bb = b;
-            @try {
-                NSData *p = BBPatchJSData(a, NULL, NULL);
-                if (p) aa = p;
-                else if ((p = BBPatchJSData(b, NULL, NULL))) bb = p;
-            } @catch (NSException *e) { }
-            ((void (^)(id, id))orig)(aa, bb);
-        };
-        return [w copy];
-    }
-    if (argc == 3) {
-        void (^w)(id, id, id) = ^(id a, id b, id c) {
-            id aa = a, bb = b, cc = c;
-            @try {
-                NSData *p = BBPatchJSData(a, NULL, NULL);
-                if (p) aa = p;
-                else if ((p = BBPatchJSData(b, NULL, NULL))) bb = p;
-                else if ((p = BBPatchJSData(c, NULL, NULL))) cc = p;
-            } @catch (NSException *e) { }
-            ((void (^)(id, id, id))orig)(aa, bb, cc);
-        };
-        return [w copy];
-    }
-    return orig;
+// 通用读文件器（sync + 2 个 async）
+#define BB_READER(NAME, TAG) \
+static id (*gO_##NAME##_rd)(id, SEL, id, NSError **) = NULL; \
+static void (*gO_##NAME##_aL)(id, SEL, id, id, id) = NULL; \
+static void (*gO_##NAME##_adL)(id, SEL, id, BOOL, id, id) = NULL; \
+static id BBH_##NAME##_rd(id self, SEL _cmd, id path, NSError **err) { \
+    id r = gO_##NAME##_rd ? gO_##NAME##_rd(self, _cmd, path, err) : nil; \
+    @try { BBOnRead([NSString stringWithFormat:@"%@.rd", @TAG], path, r); } @catch (NSException *e) { } \
+    return r; \
+} \
+static void BBH_##NAME##_aL(id self, SEL _cmd, id path, id q, id blk) { \
+    if (gO_##NAME##_aL) gO_##NAME##_aL(self, _cmd, path, q, blk); \
+    @try { BBOnReadAsync([NSString stringWithFormat:@"%@.aL", @TAG], path); } @catch (NSException *e) { } \
+} \
+static void BBH_##NAME##_adL(id self, SEL _cmd, id path, BOOL sync, id q, id blk) { \
+    if (gO_##NAME##_adL) gO_##NAME##_adL(self, _cmd, path, sync, q, blk); \
+    @try { BBOnReadAsync([NSString stringWithFormat:@"%@.adL", @TAG], path); } @catch (NSException *e) { } \
+} \
+static void BBInstallReader_##NAME(void) { \
+    BBHookOne(#NAME, "readDataWithFilePath:error:", (IMP)BBH_##NAME##_rd, (void **)&gO_##NAME##_rd, nil); \
+    BBHookOne(#NAME, "readDataWithFilePath:dispatchQueue:completion:", (IMP)BBH_##NAME##_aL, (void **)&gO_##NAME##_aL, nil); \
+    BBHookOne(#NAME, "readDataWithFilePath:syncIfDownloaded:dispatchQueue:completion:", (IMP)BBH_##NAME##_adL, (void **)&gO_##NAME##_adL, nil); \
 }
 
-// ---------------- hooks ----------------
-static id (*gO_dec)(id, SEL, id, id) = NULL;
-static void (*gO_decM)(id, SEL, id, NSRange) = NULL;
-static id (*gO_rdL)(id, SEL, id, NSError **) = NULL;
-static id (*gO_gdL)(id, SEL, id, unsigned long long, unsigned long long, NSError **) = NULL;
-static id (*gO_rdH)(id, SEL, id, NSError **) = NULL;
-static void (*gO_aL)(id, SEL, id, id, id) = NULL;
-static void (*gO_adL)(id, SEL, id, BOOL, id, id) = NULL;
-static void (*gO_aH)(id, SEL, id, id, id) = NULL;
-static void (*gO_adH)(id, SEL, id, BOOL, id, id) = NULL;
-static void (*gO_arH)(id, SEL, id, id, BOOL, id, id) = NULL;
+BB_READER(BDPODRXLoader, "L")
+BB_READER(BDPODRXFileHandle, "H")
+BB_READER(BDPSingleODRXFileHandle, "S")
+BB_READER(BDPODRFileHandle, "O")
+BB_READER(BDPNativeAppPluginLoader, "N")
+BB_READER(BDPDynamicPluginLoader, "D")
+BB_READER(BDPExceptionLoader, "E")
+BB_READER(BDPPushDebugFileHandle, "P")
 
-static void BBLogReadPath(id path, NSString *tag) {
-    @try {
-        NSString *p = [path isKindOfClass:[NSString class]] ? (NSString *)path : @"";
-        if ([p rangeOfString:@"game"].location != NSNotFound || [p hasSuffix:@".js"]) {
-            @synchronized (gBBLock) {
-                gBBLastRead = [NSString stringWithFormat:@"%@ %@", tag, p.lastPathComponent];
-            }
-            BBLog(@"[%@] %@", tag, p);
-        }
-    } @catch (NSException *e) { }
-}
-
-// 异步读取：仅在签名安全时包装 block；否则原样透传
-static id BBSafeWrapBlock(id blk, NSString *tag) {
-    if (!blk) return blk;
-    @try {
-        NSString *sig = BBBlockSignature(blk);
-        int argc = 0;
-        BOOL ok = BBSigAllObjectArgs(sig, &argc);
-        @synchronized (gBBLock) {
-            gBBLastSig = [NSString stringWithFormat:@"%@ %@ ok=%d n=%d", tag, sig ?: @"nil", ok, argc];
-        }
-        if (ok) return BBWrapCompletionTyped(blk, argc);
-    } @catch (NSException *e) { }
-    return blk;
-}
-
-static id BBWrapAsyncCall(id self, SEL _cmd, id blk, NSString *tag,
-                          uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, int shape) {
-    id useBlk = blk;
-    @try {
-        useBlk = BBSafeWrapBlock(blk, tag);
-    } @catch (NSException *e) {
-        useBlk = blk;
-    }
-    id o1 = (__bridge id)(void *)a1;
-    id o2 = (__bridge id)(void *)a2;
-    id o3 = (__bridge id)(void *)a3;
-    id o4 = (__bridge id)(void *)a4;
-    if (shape == 0) { if (gO_aL) gO_aL(self, _cmd, o1, o2, useBlk); }
-    else if (shape == 1) { if (gO_adL) gO_adL(self, _cmd, o1, (BOOL)a2, o3, useBlk); }
-    else if (shape == 2) { if (gO_aH) gO_aH(self, _cmd, o1, o2, useBlk); }
-    else if (shape == 3) { if (gO_adH) gO_adH(self, _cmd, o1, (BOOL)a2, o3, useBlk); }
-    else if (shape == 4) { if (gO_arH) gO_arH(self, _cmd, o1, o2, (BOOL)a3, o4, useBlk); }
-    return nil;
-}
-
-static id BBFinishRead(id r, id path, NSString *tag) {
-    @try {
-        gBBReadN++;
-        NSString *p = [path isKindOfClass:[NSString class]] ? (NSString *)path : @"";
-        NSUInteger rlen = [r isKindOfClass:[NSData class]] ? [(NSData *)r length] : 0;
-        if ([p rangeOfString:@"game"].location != NSNotFound || [p hasSuffix:@".js"]) {
-            @synchronized (gBBLock) {
-                gBBLastRead = [NSString stringWithFormat:@"%@ %@(%lu)", tag, p.lastPathComponent, (unsigned long)rlen];
-            }
-            if (gBBReadN <= 200) BBLog(@"[%@] %@ len=%lu", tag, p, (unsigned long)rlen);
-        }
-        NSData *pd = BBPatchJSData(r, NULL, NULL);
-        if (pd) {
-            @synchronized (gBBLock) {
-                gBBLastRead = [NSString stringWithFormat:@"%@ %@(PATCHED)", tag, p.lastPathComponent];
-            }
-            return pd;
-        }
-    } @catch (NSException *e) { }
+// getDataWithFilePath:offset:size:error:（BDPODRXLoader）
+static id (*gO_Lgd)(id, SEL, id, unsigned long long, unsigned long long, NSError **) = NULL;
+static id BBH_Lgd(id self, SEL _cmd, id path, unsigned long long off, unsigned long long size, NSError **err) {
+    id r = gO_Lgd ? gO_Lgd(self, _cmd, path, off, size, err) : nil;
+    @try { BBOnRead(@"L.gd", path, r); } @catch (NSException *e) { }
     return r;
 }
 
+// 解密器：BDPPkgFileDecrypter
+static id (*gO_dec)(id, SEL, id, id) = NULL;
 static id BBH_dec(id self, SEL _cmd, id name, id data) {
     id r = gO_dec ? gO_dec(self, _cmd, name, data) : nil;
     @try {
-        BBCnt(@"dec");
-        gBBDecN++;
-        NSString *n = [name isKindOfClass:[NSString class]] ? (NSString *)name : @"";
-        NSUInteger ilen = [data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0;
-        NSUInteger olen = [r isKindOfClass:[NSData class]] ? [(NSData *)r length] : 0;
-        if ([n rangeOfString:@"game"].location != NSNotFound || gBBDecN <= 4) {
-            @synchronized (gBBLock) {
-                gBBLastDec = [NSString stringWithFormat:@"%@ in=%lu out=%lu", n, (unsigned long)ilen, (unsigned long)olen];
-            }
-            BBLog(@"[dec] %@ in=%lu out=%lu", n, (unsigned long)ilen, (unsigned long)olen);
+        BBOnDataResult(@"dec", r);
+        if (BBCntGet(@"dec") <= 6) {
+            NSString *n = [name isKindOfClass:[NSString class]] ? (NSString *)name : @"";
+            BBLog(@"[dec] name=%@ in=%lu out=%lu", n,
+                  (unsigned long)([data isKindOfClass:[NSData class]] ? [(NSData *)data length] : 0),
+                  (unsigned long)([r isKindOfClass:[NSData class]] ? [(NSData *)r length] : 0));
         }
-        NSData *pd = BBPatchJSData(r, NULL, NULL);
-        if (pd) return pd;
     } @catch (NSException *e) { }
     return r;
 }
 
+static void (*gO_decM)(id, SEL, id, NSRange) = NULL;
 static void BBH_decM(id self, SEL _cmd, id buf, NSRange rng) {
     if (gO_decM) gO_decM(self, _cmd, buf, rng);
     @try {
         BBCnt(@"decM");
-        if (!BBObjOK(buf)) return;
-        if (![buf isKindOfClass:[NSData class]]) return;
-        NSData *d = (NSData *)buf;
-        BOOL hasGm = d.length >= 8 && BBMemmem(d.bytes, d.length, "gmssbo6q", 8) != NULL;
-        BOOL hasOp = d.length >= 12 && BBMemmem(d.bytes, d.length, "\"openid_ban\"", 12) != NULL;
-        if (!hasGm && !hasOp) {
-            static int quiet = 0;
-            if (++quiet % 25 == 1) {
-                @synchronized (gBBLock) {
-                    gBBLastDecM = [NSString stringWithFormat:@"len=%lu r=%lu,%lu gm=0 op=0",
-                                   (unsigned long)d.length, (unsigned long)rng.location, (unsigned long)rng.length];
-                }
+        const uint8_t *p = NULL;
+        NSUInteger n = 0;
+        if (BBGetBytes(buf, &p, &n)) {
+            if (BBCntGet(@"decM") <= 6) {
+                BBLog(@"[decM] len=%lu r=%lu,%lu cls=%@", (unsigned long)n,
+                      (unsigned long)rng.location, (unsigned long)rng.length, NSStringFromClass([buf class]));
             }
-            return;
-        }
-        @synchronized (gBBLock) {
-            gBBLastDecM = [NSString stringWithFormat:@"len=%lu r=%lu,%lu gm=%d op=%d",
-                           (unsigned long)d.length, (unsigned long)rng.location, (unsigned long)rng.length, hasGm, hasOp];
-        }
-        BBLog(@"[decM] len=%lu range=%lu,%lu gm=%d op=%d", (unsigned long)d.length,
-              (unsigned long)rng.location, (unsigned long)rng.length, hasGm, hasOp);
-        if ([buf isKindOfClass:[NSMutableData class]]) {
-            // 直接对可变缓冲区做严格等长补丁（不用整段 copy）
-            NSMutableData *md = (NSMutableData *)buf;
-            int didGm = 0, didOp = 0;
-            if (hasGm) {
-                NSUInteger close = 0;
-                NSInteger open = BBSafeGmDef((const uint8_t *)md.bytes, md.length, &close);
-                if (open >= 0 && close != NSNotFound && close > (NSUInteger)open + 1) {
-                    NSUInteger inner = close - (NSUInteger)open - 1;
-                    if (inner >= 7) {
-                        uint8_t *q = (uint8_t *)md.mutableBytes;
-                        memcpy(q + (NSUInteger)open + 1, "return;", 7);
-                        memset(q + (NSUInteger)open + 8, ' ', inner - 7);
-                        didGm = 1;
-                    }
-                }
-            }
-            if (hasOp) didOp = BBReplaceOpenidBan(md) ? 1 : 0;
-            if (didGm || didOp) {
-                gBBMemPatch++;
-                @synchronized (gBBLock) {
-                    gBBLastDecM = [NSString stringWithFormat:@"★ in-place gm=%d op=%d len=%lu",
-                                   didGm, didOp, (unsigned long)md.length];
-                    gBBLastPatch = [NSString stringWithFormat:@"decM gm=%d op=%d n=%lu", didGm, didOp, (unsigned long)md.length];
-                }
-                if (gBBMemPatch <= 6) BBLog(@"★ decM 就地等长补丁 gm=%d op=%d len=%lu", didGm, didOp, (unsigned long)md.length);
-            }
+            BBMaybeCaptureJS(@"decM", p, n);
         }
     } @catch (NSException *e) { }
 }
 
-static id BBH_rdL(id self, SEL _cmd, id path, NSError **err) {
-    id r = gO_rdL ? gO_rdL(self, _cmd, path, err) : nil;
-    return BBFinishRead(r, path, @"Lrd");
+// 解密器：BDPSTTPKGDecrypter
+static id (*gO_sttpkgDec)(id, SEL, id) = NULL;
+static id BBH_sttpkgDec(id self, SEL _cmd, id data) {
+    id r = gO_sttpkgDec ? gO_sttpkgDec(self, _cmd, data) : nil;
+    @try { BBOnDataResult(@"sttpkg.dec", r); } @catch (NSException *e) { }
+    return r;
+}
+static id (*gO_sttpkgHdr)(id, SEL, id) = NULL;
+static id BBH_sttpkgHdr(id self, SEL _cmd, id data) {
+    id r = gO_sttpkgHdr ? gO_sttpkgHdr(self, _cmd, data) : nil;
+    @try { BBOnDataResult(@"sttpkg.hdr", r); } @catch (NSException *e) { }
+    return r;
 }
 
-static id BBH_rdH(id self, SEL _cmd, id path, NSError **err) {
-    id r = gO_rdH ? gO_rdH(self, _cmd, path, err) : nil;
-    return BBFinishRead(r, path, @"Hrd");
+// JS 运行时：BDPRuntime
+static void (*gO_rtLoad)(id, SEL, id, id, id) = NULL;
+static void BBH_rtLoad(id self, SEL _cmd, id script, id fileSource, id completion) {
+    @try { BBOnScript(@"rt.load", script, fileSource); } @catch (NSException *e) { }
+    if (gO_rtLoad) gO_rtLoad(self, _cmd, script, fileSource, completion);
+}
+static void (*gO_rtTryLoad)(id, SEL, id, id, id) = NULL;
+static void BBH_rtTryLoad(id self, SEL _cmd, id script, id fileSource, id completion) {
+    @try { BBOnScript(@"rt.tryLoad", script, fileSource); } @catch (NSException *e) { }
+    if (gO_rtTryLoad) gO_rtTryLoad(self, _cmd, script, fileSource, completion);
+}
+static void (*gO_rtEval)(id, SEL, id, id) = NULL;
+static void BBH_rtEval(id self, SEL _cmd, id script, id completion) {
+    @try { BBOnScript(@"rt.eval", script, nil); } @catch (NSException *e) { }
+    if (gO_rtEval) gO_rtEval(self, _cmd, script, completion);
 }
 
-static id BBH_gdL(id self, SEL _cmd, id path, unsigned long long off, unsigned long long size, NSError **err) {
-    id r = gO_gdL ? gO_gdL(self, _cmd, path, off, size, err) : nil;
-    return BBFinishRead(r, path, @"Lgd");
+// BDPJCContext / BDPQJContext evaluateScript:withSourceURL:
+static id (*gO_jcEval)(id, SEL, id, id) = NULL;
+static id BBH_jcEval(id self, SEL _cmd, id script, id url) {
+    id r = gO_jcEval ? gO_jcEval(self, _cmd, script, url) : nil;
+    @try { BBOnScript(@"jc.eval", script, nil); } @catch (NSException *e) { }
+    return r;
+}
+static id (*gO_qjEval)(id, SEL, id, id) = NULL;
+static id BBH_qjEval(id self, SEL _cmd, id script, id url) {
+    id r = gO_qjEval ? gO_qjEval(self, _cmd, script, url) : nil;
+    @try { BBOnScript(@"qj.eval", script, nil); } @catch (NSException *e) { }
+    return r;
 }
 
-static void BBH_aL(id self, SEL _cmd, id path, id q, id blk) {
-    BBCnt(@"Las"); BBLogReadPath(path, @"Las");
-    BBWrapAsyncCall(self, _cmd, blk, @"Las", (uintptr_t)(__bridge void *)path, (uintptr_t)(__bridge void *)q, 0, 0, 0);
-}
-static void BBH_adL(id self, SEL _cmd, id path, BOOL sync, id q, id blk) {
-    BBCnt(@"Lad"); BBLogReadPath(path, @"Lad");
-    BBWrapAsyncCall(self, _cmd, blk, @"Lad", (uintptr_t)(__bridge void *)path, (uintptr_t)sync, (uintptr_t)(__bridge void *)q, 0, 1);
-}
-static void BBH_aH(id self, SEL _cmd, id path, id q, id blk) {
-    BBCnt(@"Has"); BBLogReadPath(path, @"Has");
-    BBWrapAsyncCall(self, _cmd, blk, @"Has", (uintptr_t)(__bridge void *)path, (uintptr_t)(__bridge void *)q, 0, 0, 2);
-}
-static void BBH_adH(id self, SEL _cmd, id path, BOOL sync, id q, id blk) {
-    BBCnt(@"Had"); BBLogReadPath(path, @"Had");
-    BBWrapAsyncCall(self, _cmd, blk, @"Had", (uintptr_t)(__bridge void *)path, (uintptr_t)sync, (uintptr_t)(__bridge void *)q, 0, 3);
-}
-static void BBH_arH(id self, SEL _cmd, id rpath, id pagePath, BOOL sync, id q, id blk) {
-    BBCnt(@"Har"); BBLogReadPath(rpath, @"HarR"); BBLogReadPath(pagePath, @"HarP");
-    BBWrapAsyncCall(self, _cmd, blk, @"Har", (uintptr_t)(__bridge void *)rpath, (uintptr_t)(__bridge void *)pagePath, (uintptr_t)sync, (uintptr_t)(__bridge void *)q, 4);
+// BDPWKGamePage evaluateScript:completion:
+static void (*gO_wkEval)(id, SEL, id, id) = NULL;
+static void BBH_wkEval(id self, SEL _cmd, id script, id completion) {
+    @try { BBOnScript(@"wk.eval", script, nil); } @catch (NSException *e) { }
+    if (gO_wkEval) gO_wkEval(self, _cmd, script, completion);
 }
 
-static BOOL BBHookOne(const char *clsName, const char *selName, IMP hook, void **origOut, const char *tag) {
-    if (*origOut != NULL) return YES;
-    Class c = objc_getClass(clsName);
-    if (!c) { BBSetHook([NSString stringWithUTF8String:tag], @"noC"); return NO; }
-    Method m = class_getInstanceMethod(c, sel_registerName(selName));
-    if (!m) { BBSetHook([NSString stringWithUTF8String:tag], @"noM"); return NO; }
-    *origOut = (void *)method_setImplementation(m, hook);
-    gBBHookOK++;
-    BBSetHook([NSString stringWithUTF8String:tag], @"OK");
-    return YES;
+// BusinessEngine evaluateScript:pageID:dest:completion:
+#define BB_ENGINE(NAME, TAG) \
+static void (*gO_##NAME##_eval)(id, SEL, id, long long, unsigned long long, id) = NULL; \
+static void BBH_##NAME##_eval(id self, SEL _cmd, id script, long long pageID, unsigned long long dest, id completion) { \
+    @try { BBOnScript([NSString stringWithFormat:@"%@.eval", @TAG], script, nil); } @catch (NSException *e) { } \
+    if (gO_##NAME##_eval) gO_##NAME##_eval(self, _cmd, script, pageID, dest, completion); \
 }
 
-static void BBInstallHooks(void) {
+BB_ENGINE(BDPNativeGameBusinessEngine, "engN")
+BB_ENGINE(BDPWKGameBusinessEngine, "engW")
+BB_ENGINE(BDPStarkBusinessEngine, "engS")
+BB_ENGINE(BDPInteractGameBusinessEngine, "engI")
+BB_ENGINE(BDPAnnieAppBusinessEngine, "engA")
+
+static void BBInstallHooksOnce(void) {
     @synchronized (gBBLock) {
-        BBHookOne("BDPPkgFileDecrypter", "decryptFileWithName:data:", (IMP)BBH_dec, (void **)&gO_dec, "dec");
-        BBHookOne("BDPPkgFileDecrypter", "decryptedMutableData:inRange:", (IMP)BBH_decM, (void **)&gO_decM, "decM");
-        BBHookOne("BDPODRXLoader", "readDataWithFilePath:error:", (IMP)BBH_rdL, (void **)&gO_rdL, "Lrd");
-        BBHookOne("BDPODRXLoader", "getDataWithFilePath:offset:size:error:", (IMP)BBH_gdL, (void **)&gO_gdL, "Lgd");
-        BBHookOne("BDPODRXLoader", "readDataWithFilePath:dispatchQueue:completion:", (IMP)BBH_aL, (void **)&gO_aL, "Las");
-        BBHookOne("BDPODRXLoader", "readDataWithFilePath:syncIfDownloaded:dispatchQueue:completion:", (IMP)BBH_adL, (void **)&gO_adL, "Lad");
-        BBHookOne("BDPODRXFileHandle", "readDataWithFilePath:error:", (IMP)BBH_rdH, (void **)&gO_rdH, "Hrd");
-        BBHookOne("BDPODRXFileHandle", "readDataWithFilePath:dispatchQueue:completion:", (IMP)BBH_aH, (void **)&gO_aH, "Has");
-        BBHookOne("BDPODRXFileHandle", "readDataWithFilePath:syncIfDownloaded:dispatchQueue:completion:", (IMP)BBH_adH, (void **)&gO_adH, "Had");
-        BBHookOne("BDPODRXFileHandle", "readDataWithRPath:pagePath:syncIfDownloaded:dispatchQueue:completion:", (IMP)BBH_arH, (void **)&gO_arH, "Har");
+        BBInstallReader_BDPODRXLoader();
+        BBInstallReader_BDPODRXFileHandle();
+        BBInstallReader_BDPSingleODRXFileHandle();
+        BBInstallReader_BDPODRFileHandle();
+        BBInstallReader_BDPNativeAppPluginLoader();
+        BBInstallReader_BDPDynamicPluginLoader();
+        BBInstallReader_BDPExceptionLoader();
+        BBInstallReader_BDPPushDebugFileHandle();
+        BBHookOne("BDPODRXLoader", "getDataWithFilePath:offset:size:error:", (IMP)BBH_Lgd, (void **)&gO_Lgd, nil);
+        BBHookOne("BDPPkgFileDecrypter", "decryptFileWithName:data:", (IMP)BBH_dec, (void **)&gO_dec, nil);
+        BBHookOne("BDPPkgFileDecrypter", "decryptedMutableData:inRange:", (IMP)BBH_decM, (void **)&gO_decM, nil);
+        BBHookOne("BDPSTTPKGDecrypter", "decrypt:", (IMP)BBH_sttpkgDec, (void **)&gO_sttpkgDec, nil);
+        BBHookOne("BDPSTTPKGDecrypter", "headerParse:", (IMP)BBH_sttpkgHdr, (void **)&gO_sttpkgHdr, nil);
+        BBHookOne("BDPRuntime", "loadScript:withFileSource:completion:", (IMP)BBH_rtLoad, (void **)&gO_rtLoad, nil);
+        BBHookOne("BDPRuntime", "tryLoadScript:withFileSource:completion:", (IMP)BBH_rtTryLoad, (void **)&gO_rtTryLoad, nil);
+        BBHookOne("BDPRuntime", "evaluateScript:completion:", (IMP)BBH_rtEval, (void **)&gO_rtEval, nil);
+        BBHookOne("BDPJCContext", "evaluateScript:withSourceURL:", (IMP)BBH_jcEval, (void **)&gO_jcEval, nil);
+        BBHookOne("BDPQJContext", "evaluateScript:withSourceURL:", (IMP)BBH_qjEval, (void **)&gO_qjEval, nil);
+        BBHookOne("BDPWKGamePage", "evaluateScript:completion:", (IMP)BBH_wkEval, (void **)&gO_wkEval, nil);
+        BBHookOne("BDPNativeGameBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPNativeGameBusinessEngine_eval, (void **)&gO_BDPNativeGameBusinessEngine_eval, nil);
+        BBHookOne("BDPWKGameBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPWKGameBusinessEngine_eval, (void **)&gO_BDPWKGameBusinessEngine_eval, nil);
+        BBHookOne("BDPStarkBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPStarkBusinessEngine_eval, (void **)&gO_BDPStarkBusinessEngine_eval, nil);
+        BBHookOne("BDPInteractGameBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPInteractGameBusinessEngine_eval, (void **)&gO_BDPInteractGameBusinessEngine_eval, nil);
+        BBHookOne("BDPAnnieAppBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPAnnieAppBusinessEngine_eval, (void **)&gO_BDPAnnieAppBusinessEngine_eval, nil);
     }
 }
 
-// ---------------- 沙盒扫描 ----------------
-static void BBAddPkgInfo(NSString *base, unsigned long long size) {
-    @synchronized (gBBLock) {
-        NSString *s = [NSString stringWithFormat:@"%@(%llu)", base, size];
-        if (![gBBPkgList containsObject:s]) {
-            [gBBPkgList addObject:s];
-            while (gBBPkgList.count > 4) [gBBPkgList removeObjectAtIndex:0];
-        }
-    }
-}
-
-static void BBProcessFile(NSString *full) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSDictionary *attr = [fm attributesOfItemAtPath:full error:nil];
-    if (!attr) return;
-    if (![attr[NSFileType] isEqual:NSFileTypeRegular]) return;
-    unsigned long long size = [attr fileSize];
-    NSString *ext = full.pathExtension.lowercaseString;
-    NSString *base = full.lastPathComponent;
-
-    if ([ext isEqualToString:@"pkg"]) {
-        if (size == BB_ORIG_SIZE && gBBPatched) {
-            NSData *cur = [NSData dataWithContentsOfFile:full options:0 error:nil];
-            if (!cur || cur.length != BB_ORIG_SIZE) return;
-            NSString *m = BBMD5Hex(cur);
-            if ([m isEqualToString:BB_PATCH_MD5]) return;
-            if ([m isEqualToString:BB_ORIG_MD5]) {
-                if (gBBBackupPath && ![fm fileExistsAtPath:gBBBackupPath]) {
-                    if ([cur writeToFile:gBBBackupPath atomically:YES]) BBLog(@"原包已备份 -> %@", gBBBackupPath);
-                }
-                if (BBWriteInPlace(full, gBBPatched)) {
-                    NSString *m2 = BBMD5Hex([NSData dataWithContentsOfFile:full]);
-                    gBBReplaced++;
-                    BBLog(@"★ 磁盘替换游戏包成功 -> %@ md5=%@ %@", full, m2,
-                          [m2 isEqualToString:BB_PATCH_MD5] ? @"OK" : @"FAIL");
-                } else {
-                    gBBReplFail++;
-                    BBLog(@"替换失败 %@", full);
-                }
-            } else {
-                BBLog(@"pkg %@ md5=%@ 不认识，跳过", full, m);
-            }
-        } else if (size > 100000ULL) {
-            gBBFoundPkg++;
-            BBAddPkgInfo(base, size);
-            if (![gBBLoggedPkg containsObject:full]) {
-                [gBBLoggedPkg addObject:full];
-                BBLog(@"pkg(候选) %@ size=%llu", full, size);
-            }
-        }
-        return;
-    }
-
-    if ([base isEqualToString:@"game.js"] || ([ext isEqualToString:@"js"] && size == BB_JS_SIZE)) {
-        if (size > 30 * 1024 * 1024) return;
-        NSData *cur = [NSData dataWithContentsOfFile:full options:0 error:nil];
-        if (!cur) return;
-        NSData *p = BBPatchJSData(cur, NULL, NULL);
-        if (p) {
-            if (BBWriteInPlace(full, p)) {
-                gBBReplaced++;
-                BBLog(@"★ 磁盘改写明文 game.js 成功 -> %@", full);
-            }
-        }
-        return;
-    }
-
-    if (size > 500000ULL) {
-        @synchronized (gBBLock) {
-            if ([gBBLastBig isEqualToString:@"-"]) gBBLastBig = [NSString stringWithFormat:@"%@(%llu)", base, size];
-            else if (gBBLastBig.length < 60) gBBLastBig = [NSString stringWithFormat:@"%@ +%@(%llu)", gBBLastBig, base, size];
-        }
-    }
-}
-
-static void BBDiscoverDirs(int maxDepth, int maxVisited) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    static NSSet *skip = nil;
-    if (!skip) {
-        skip = [NSSet setWithArray:@[@"BDVideoCache", @"video", @"VideoCache", @"Music", @"Covers",
-                                     @"covers", @"player", @"offline", @"image", @"images",
-                                     @"image_cache", @"awemeCache", @"Video", @"music",
-                                     @".Trash", @"tmp_video", @"AVAssetCache", @"Audio", @"audio"]];
-    }
-    NSMutableArray *qDirs = [NSMutableArray array];
-    NSMutableArray *qDepth = [NSMutableArray array];
-    @synchronized (gBBLock) {
-        for (NSString *r in gBBDirs) { [qDirs addObject:r]; [qDepth addObject:@0]; }
-    }
-    NSUInteger head = 0;
-    int visited = 0;
-    while (head < qDirs.count && visited < maxVisited) {
-        NSString *dir = qDirs[head];
-        int depth = [qDepth[head] intValue];
-        head++;
-        if (depth > maxDepth) continue;
-        visited++;
-        NSArray *items = [fm contentsOfDirectoryAtPath:dir error:nil];
-        BOOL hasPkg = NO;
-        for (NSString *name in items) {
-            @autoreleasepool {
-                if ([skip containsObject:name]) continue;
-                NSString *full = [dir stringByAppendingPathComponent:name];
-                NSDictionary *a = [fm attributesOfItemAtPath:full error:nil];
-                BOOL isDir = [a[NSFileType] isEqual:NSFileTypeDirectory];
-                if (!isDir) {
-                    if ([name hasSuffix:@".pkg"]) hasPkg = YES;
-                    continue;
-                }
-                BOOL known = NO;
-                @synchronized (gBBLock) {
-                    if ([name rangeOfString:BB_APPID].location != NSNotFound) {
-                        if (![gBBDirs containsObject:full]) [gBBDirs addObject:full];
-                        known = YES;
-                    }
-                    if ([name isEqualToString:@"launchcache"] || [name isEqualToString:@"bdp"] ||
-                        [name isEqualToString:@"appbrand"] || [name isEqualToString:@"mgl"] ||
-                        [name rangeOfString:@"miniapp"].location != NSNotFound ||
-                        [name rangeOfString:@"MiniApp"].location != NSNotFound) {
-                        if (![gBBDirs containsObject:full]) [gBBDirs addObject:full];
-                        known = YES;
-                    }
-                }
-                if (!known && depth < maxDepth) {
-                    [qDirs addObject:full];
-                    [qDepth addObject:@(depth + 1)];
-                }
-            }
-        }
-        if (hasPkg) {
-            @synchronized (gBBLock) {
-                if (![gBBDirs containsObject:dir]) [gBBDirs addObject:dir];
-            }
-        }
-    }
-}
-
-static void BBScanKnownDirs(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *snapshot;
-    @synchronized (gBBLock) { snapshot = [gBBDirs copy]; }
-    for (NSString *d in snapshot) {
-        if (![fm fileExistsAtPath:d]) continue;
-        NSDirectoryEnumerator *en = [fm enumeratorAtPath:d];
-        int cnt = 0;
-        for (NSString *rel in en) {
-            @autoreleasepool {
-                if (++cnt > 6000) break;
-                NSString *ext = rel.pathExtension.lowercaseString;
-                NSString *base = rel.lastPathComponent;
-                if (!([ext isEqualToString:@"pkg"] || [ext isEqualToString:@"js"] ||
-                      [base isEqualToString:@"game.js"])) continue;
-                BBProcessFile([d stringByAppendingPathComponent:rel]);
-            }
-        }
-    }
-}
-
-// ---------------- 屏幕浮层（只读诊断） ----------------
+// ---------------- 状态汇总 ----------------
 static NSString *BBSnap(void) {
     @synchronized (gBBLock) {
-        NSMutableString *s = [NSMutableString string];
-        [s appendFormat:@"BB v25 pid=%d up=%lds\n", getpid(), (long)(time(NULL) - gBBCtorTime)];
-        [s appendString:@"hk "];
-        @synchronized (gBBHookStat) {
-            NSArray *keys = [gBBHookStat.allKeys sortedArrayUsingSelector:@selector(compare:)];
-            for (NSString *k in keys) [s appendFormat:@"%@=%@ ", k, gBBHookStat[k]];
+        NSMutableString *s = [NSMutableString stringWithFormat:@"[stat] up=%ld hooks=%d", (long)(time(NULL) - gBBCtorTime), gBBHookOK];
+        @synchronized (gBBCnt) {
+            NSArray *keys = [gBBCnt.allKeys sortedArrayUsingSelector:@selector(compare:)];
+            for (NSString *k in keys) {
+                int v = [gBBCnt[k] intValue];
+                if (v > 0) [s appendFormat:@" %@=%d", k, v];
+            }
         }
-        [s appendString:@"\n"];
-        [s appendFormat:@"cnt dec=%d decM=%d Lrd=%d Lgd=%d Hrd=%d\n", BBCntGet(@"dec"), BBCntGet(@"decM"),
-         BBCntGet(@"Lrd"), BBCntGet(@"Lgd"), BBCntGet(@"Hrd")];
-        [s appendFormat:@"cnt Las=%d Lad=%d Has=%d Had=%d Har=%d\n", BBCntGet(@"Las"), BBCntGet(@"Lad"),
-         BBCntGet(@"Has"), BBCntGet(@"Had"), BBCntGet(@"Har")];
-        [s appendFormat:@"dirs=%d pkg=%d rep=%d mem=%d skip=%d/%d\n", (int)gBBDirs.count, gBBFoundPkg, gBBReplaced,
-         gBBMemPatch, gBBGmSkip, gBBOpSkip];
-        [s appendFormat:@"patch:%@\n", gBBLastPatch];
-        [s appendFormat:@"dec:%@\n", gBBLastDec];
-        [s appendFormat:@"rd:%@\n", gBBLastRead];
-        [s appendFormat:@"sig:%@\n", gBBLastSig];
-        [s appendFormat:@"dM:%@\n", gBBLastDecM];
-        [s appendFormat:@"big:%@\n", gBBLastBig];
-        if (gBBPkgList.count) [s appendFormat:@"pkg:%@\n", [gBBPkgList componentsJoinedByString:@","]];
-        NSArray *rec = gBBRecent.count > 3 ? [gBBRecent subarrayWithRange:NSMakeRange(gBBRecent.count - 3, 3)] : gBBRecent;
-        for (NSString *l in rec) [s appendFormat:@">%@\n", l];
+        [s appendFormat:@" | jsSeen=%d js=%@ rd=%@", gBBJsSeen, gBBLastJs, gBBLastRd];
         return s;
     }
 }
 
-static void BBOverlayCreate(void) {
-    if (gBBWin) return;
-    if (@available(iOS 13.0, *)) {
-        UIWindowScene *ws = nil;
-        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
-            if ([sc isKindOfClass:[UIWindowScene class]]) {
-                ws = (UIWindowScene *)sc;
-                if (sc.activationState == UISceneActivationStateForegroundActive) break;
-            }
-        }
-        if (!ws) return;
-        CGRect f = UIScreen.mainScreen.bounds;
-        UIWindow *w = [[UIWindow alloc] initWithWindowScene:ws];
-        w.frame = f;
-        w.windowLevel = UIWindowLevelStatusBar + 100;
-        w.backgroundColor = [UIColor clearColor];
-        w.userInteractionEnabled = NO;
-        UIViewController *vc = [[UIViewController alloc] init];
-        vc.view.backgroundColor = [UIColor clearColor];
-        vc.view.userInteractionEnabled = NO;
-        w.rootViewController = vc;
-        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(3, 44, f.size.width - 6, 290)];
-        l.numberOfLines = 0;
-        l.lineBreakMode = NSLineBreakByCharWrapping;
-        if (@available(iOS 13.0, *)) l.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightMedium];
-        else l.font = [UIFont systemFontOfSize:9];
-        l.textColor = [UIColor colorWithRed:0.45 green:1.0 blue:0.45 alpha:1.0];
-        l.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
-        l.userInteractionEnabled = NO;
-        [vc.view addSubview:l];
-        w.hidden = NO;
-        gBBWin = w;
-        gBBLabel = l;
-        BBLog(@"overlay created %@", NSStringFromCGRect(f));
-    }
-}
-
-static void BBTick(void) {
-    @try {
-        if (!gBBWin) BBOverlayCreate();
-        if (!gBBWin) return;
-        long up = (long)(time(NULL) - gBBCtorTime);
-        if (up > 900) { gBBWin.hidden = YES; return; }
-        gBBWin.hidden = NO;
-        gBBLabel.text = BBSnap();
-    } @catch (NSException *e) { }
-}
-
-static void BBScheduleOverlay(int n) {
+static void BBTick(int n) {
     if (n <= 0) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        BBTick();
-        BBScheduleOverlay(n - 1);
+    @try { BBLog(@"%@", BBSnap()); } @catch (NSException *e) { }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        BBTick(n - 1);
     });
-}
-
-static void BBScanPass(int pass) {
-    BBInstallHooks();
-    if (pass == 1 || pass % 10 == 0) BBDiscoverDirs(8, 3000);
-    BBInstallHooks();
-    BBScanKnownDirs();
 }
 
 __attribute__((constructor)) static void BBInit(void) {
     @autoreleasepool {
         gBBCtorTime = time(NULL);
         gBBLock = [[NSRecursiveLock alloc] init];
-        gBBDirs = [NSMutableArray array];
-        gBBLoggedPkg = [NSMutableSet set];
-        gBBRecent = [NSMutableArray array];
-        gBBPkgList = [NSMutableArray array];
-        gBBHookStat = [NSMutableDictionary dictionary];
         gBBCnt = [NSMutableDictionary dictionary];
-        gBBLogPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/banbypass.log"];
-        gBBBackupPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/banbypass_orig_b8a4618.pkg"];
-        NSString *crashLog = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/banbypass_crash.log"];
+        gBBRecent = [NSMutableArray array];
+        gBBSnipDone = [NSMutableSet set];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+        [fm createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+        gBBLogPath = [docs stringByAppendingPathComponent:@"banbypass.log"];
+        NSString *crashLog = [docs stringByAppendingPathComponent:@"banbypass_crash.log"];
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        NSString *rp = [b pathForResource:@"b8a4618_fix" ofType:@"pkg"];
-        gBBPatched = [NSData dataWithContentsOfFile:rp options:0 error:nil];
-        BBLog(@"==== BanBypass v25 loaded: pid=%d bundle=%@ ver=%@/%@ res=%@ bytes=%lu ====",
+        BBLog(@"==== BanBypass v26 (observe-only) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
-              [b objectForInfoDictionaryKey:@"CFBundleVersion"],
-              rp.lastPathComponent, (unsigned long)gBBPatched.length);
-        if (gBBPatched.length != BB_ORIG_SIZE) {
-            BBLog(@"补丁包资源缺失或大小不符（%lu != %lu），磁盘替换停用（内存 hook 仍生效）",
-                  (unsigned long)gBBPatched.length, (unsigned long)BB_ORIG_SIZE);
-            gBBPatched = nil;
-        }
-        NSMutableArray *roots = [NSMutableArray array];
-        [roots addObject:NSHomeDirectory()];
-        [roots addObject:NSTemporaryDirectory()];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        for (NSString *gid in @[@"group.com.soda.music.groups", @"group.com.soda.music.widget", @"group.com.soda.music"]) {
-            NSURL *u = [fm containerURLForSecurityApplicationGroupIdentifier:gid];
-            if (u && u.path) {
-                [roots addObject:u.path];
-                BBLog(@"group container %@ -> %@", gid, u.path);
-            }
-        }
-        @synchronized (gBBLock) {
-            for (NSString *r in roots) if (r && ![gBBDirs containsObject:r]) [gBBDirs addObject:r];
-        }
-        BBScheduleOverlay(1000);
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            @autoreleasepool {
-                sleep(1);
-                for (int i = 1; i <= 200; i++) {
-                    @autoreleasepool {
-                        BBScanPass(i);
-                    }
-                    sleep(i < 60 ? 3 : 30);
-                }
-            }
+              [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
+        BBInstallHooksOnce();
+        // 兜底：0.5s / 1.5s 后再补一次（类若延迟加载）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            BBInstallHooksOnce();
+            int n = 0;
+            @synchronized (gBBCnt) { for (NSNumber *v in gBBCnt.allValues) n += v.intValue; }
+            int ok = 0;
+            @synchronized (gBBLock) { ok = gBBHookOK; }
+            BBLog(@"hooks installed=%d (0.5s retry)", ok);
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+            BBTick(150);
         });
     }
 }
