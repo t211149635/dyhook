@@ -1,5 +1,14 @@
-// BanBypass.m v29 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
-//   封禁弹窗屏蔽（v27 精准补丁）+ 变速悬浮窗（平滑虚拟时钟 + Cocos 2.x UI，0.25x~8x）
+// BanBypass.m v30 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+//   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
+//
+// v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
+//   我们在 NSData 上 append bootstrap 变成 8,950,969 字节 / 换了新 NSMutableData 对象 → 游戏脚本没被执行。
+// v30 方案：
+//   1) 恢复 v27 的“原地等长”改写（NSMutableData 直接改字节，不换对象、不变长度），封禁补丁照常生效；
+//   2) 变速脚本不再塞进 game.js 文件数据，而是 interpose JavaScriptCore C 接口
+//        JSStringCreateWithUTF8CString / JSStringCreateWithCharacters：
+//      当 JS 引擎把 8.9MB 的 game.js 源码转成 JSString 时，顺手打 P1/P2 并在末尾追加 bootstrap，
+//      既绕过文件长度/对象校验，又能进同一个 JS 全局上下文（和 v27 同样的补丁效果）。
 //
 // v28 新增：在 v27 已验证的完整明文返回点上，对 game.js 末尾追加约 6.6KB 自包含 JS：
 //   1) 平滑虚拟时钟：包装 Date.now / performance.now / requestAnimationFrame，
@@ -55,6 +64,7 @@ static NSString *gBBLogPath = nil;
 static int gBBHookOK = 0;
 static int gBBPatchCnt = 0;
 static int gBBBigReads = 0;
+static int gBBJscHits = 0;
 static time_t gBBCtorTime = 0;
 static char gBBCrashPath[600];
 
@@ -427,57 +437,45 @@ static int BBPatchMem(uint8_t *p, NSUInteger n) {
     return 2;
 }
 
-// v28: 幂等判断——P1/P2 已补丁态且末尾已追加 bootstrap 时直接返回原对象（零拷贝）
-static BOOL BBIsPatchedWithBoot(const uint8_t *raw, NSUInteger n) {
-    if (!raw) return NO;
-    if (BBMemmem(raw, n, "__bbSpeedBoot", 13) == NULL) return NO;
-    if (!(n > kP1Off + kP1Len && memcmp(raw + kP1Off, gP1N, kP1Len) == 0)) return NO;
-    if (!(n > kP2Off + kP2Len && memcmp(raw + kP2Off, gP2N, kP2Len) == 0)) return NO;
-    return YES;
-}
-
-static BOOL BBIsTargetJS(const uint8_t *raw, NSUInteger n) {
-    if (!raw || n < kGateMin || n > kGateMax) return NO;
-    return BBMemmem(raw, n, kP1, kP1Len) != NULL ||
-           BBMemmem(raw, n, gP1N, kP1Len) != NULL ||
-           BBMemmem(raw, n, kP2, kP2Len) != NULL ||
-           BBMemmem(raw, n, gP2N, kP2Len) != NULL;
-}
-
-// NSData 路径：粗筛后拷贝一份可变副本，打 P1/P2 + 追加 bootstrap，返回新对象
+// v30: NSData 路径恢复 v27 的原地等长改写（不 append、不换对象、不改长度）
 static id BBTryPatchData(NSString *tag, id r) {
     @try {
         if (![r isKindOfClass:[NSData class]]) return r;
         NSData *d = (NSData *)r;
         NSUInteger n = d.length;
         if (n < kGateMin || n > kGateMax) return r;
-        const uint8_t *raw = (const uint8_t *)d.bytes;
-        if (!BBIsTargetJS(raw, n)) return r;
-        if (BBIsPatchedWithBoot(raw, n)) return r;
 
+        if ([d isKindOfClass:[NSMutableData class]]) {
+            uint8_t *p = (uint8_t *)[(NSMutableData *)d mutableBytes];
+            if (!p) return r;
+            int res = BBPatchMem(p, n);
+            if (res == 1) {
+                gBBPatchCnt++;
+                BBLog(@"[patch] %@ NSMutableData 原地改写成功 len=%lu (总次数=%d)",
+                      tag, (unsigned long)n, gBBPatchCnt);
+            }
+            return r;
+        }
+        const uint8_t *raw = (const uint8_t *)d.bytes;
+        if (!raw) return r;
+        // 粗筛：只拷贝确实命中原串的不可变 NSData（已是补丁态则跳过）
+        if (BBMemmem(raw, n, kP1, kP1Len) == NULL && BBMemmem(raw, n, kP2, kP2Len) == NULL) return r;
         NSMutableData *m = [d mutableCopy];
         if (!m) return r;
         uint8_t *p = (uint8_t *)[m mutableBytes];
         if (!p) return r;
         int res = BBPatchMem(p, n);
-        const char *boot = kBBBootstrap;
-        size_t blen = strlen(boot);
-        BOOL bootAdded = NO;
-        if (blen > 0 && BBMemmem(p, n, "__bbSpeedBoot", 13) == NULL) {
-            [m appendBytes:boot length:blen];
-            bootAdded = YES;
-        }
-        if (res == 1 || bootAdded) {
+        if (res == 1) {
             gBBPatchCnt++;
-            BBLog(@"[patch] %@ %@ → patched+speed boot=%d len=%lu→%lu (总次数=%d)",
-                  tag, NSStringFromClass([d class]), (int)bootAdded,
-                  (unsigned long)n, (unsigned long)[m length], gBBPatchCnt);
+            BBLog(@"[patch] %@ %@ → NSMutableData 副本改写成功 len=%lu (总次数=%d)",
+                  tag, NSStringFromClass([d class]), (unsigned long)n, gBBPatchCnt);
+            return m;
         }
-        return m;
+        return r;
     } @catch (NSException *e) { return r; }
 }
 
-// NSString 路径（兜底）：长度 ≥5M 字符才处理；命中则返回打好补丁+追加 bootstrap 的新字符串
+// v30: NSString 路径保持 v27 行为（只做 P1/P2 等长改写，不追加）
 static id BBTryPatchString(NSString *tag, id r) {
     @try {
         if (![r isKindOfClass:[NSString class]]) return r;
@@ -487,34 +485,138 @@ static id BBTryPatchString(NSString *tag, id r) {
         if (!u) return r;
         NSUInteger n = strlen(u);
         if (n < kGateMin || n > kGateMax) return r;
-        if (!BBIsTargetJS((const uint8_t *)u, n)) return r;
-        if (BBIsPatchedWithBoot((const uint8_t *)u, n)) return r;
-
-        size_t blen = strlen(kBBBootstrap);
-        char *buf = (char *)malloc(n + blen + 1);
+        if (BBMemmem((const uint8_t *)u, n, kP1, kP1Len) == NULL &&
+            BBMemmem((const uint8_t *)u, n, kP2, kP2Len) == NULL) return r;
+        char *buf = (char *)malloc(n);
         if (!buf) return r;
         memcpy(buf, u, n);
         int res = BBPatchMem((uint8_t *)buf, n);
-        BOOL bootAdded = NO;
-        if (blen > 0 && BBMemmem((const uint8_t *)buf, n, "__bbSpeedBoot", 13) == NULL) {
-            memcpy(buf + n, kBBBootstrap, blen);
-            bootAdded = YES;
-        }
-        buf[n + (bootAdded ? blen : 0)] = 0;
         id out = r;
-        if (res == 1 || bootAdded) {
-            NSString *ns = [[NSString alloc] initWithBytes:buf length:n + (bootAdded ? blen : 0) encoding:NSUTF8StringEncoding];
+        if (res == 1) {
+            NSString *ns = [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
             if (ns) {
                 gBBPatchCnt++;
                 out = ns;
-                BBLog(@"[patch] %@ NSString 副本 patched+speed boot=%d len=%lu→%lu (总次数=%d)",
-                      tag, (int)bootAdded, (unsigned long)n, (unsigned long)ns.length, gBBPatchCnt);
+                BBLog(@"[patch] %@ NSString 副本改写成功 len=%lu (总次数=%d)",
+                      tag, (unsigned long)n, gBBPatchCnt);
             }
         }
         free(buf);
         return out;
     } @catch (NSException *e) { return r; }
 }
+
+// ---------------- v30: JavaScriptCore 层注入（不改 game.js 长度） ----------------
+typedef const struct OpaqueJSString *BBJSStringRef;
+typedef unsigned short BBJSChar;
+extern BBJSStringRef JSStringCreateWithUTF8CString(const char *string);
+extern BBJSStringRef JSStringCreateWithCharacters(const BBJSChar *chars, size_t length);
+
+static void *gBBJSCHandle = NULL;
+static BBJSStringRef (*gBBRealUTF8)(const char *) = NULL;
+static BBJSStringRef (*gBBRealChars)(const BBJSChar *, size_t) = NULL;
+static int gBBJSCLogged = 0;
+
+static void BBJSCInit(void) {
+    if (gBBRealUTF8) return;
+    gBBJSCHandle = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore", RTLD_LAZY | RTLD_GLOBAL);
+    if (gBBJSCHandle) {
+        gBBRealUTF8 = (BBJSStringRef (*)(const char *))dlsym(gBBJSCHandle, "JSStringCreateWithUTF8CString");
+        gBBRealChars = (BBJSStringRef (*)(const BBJSChar *, size_t))dlsym(gBBJSCHandle, "JSStringCreateWithCharacters");
+    }
+    if (!gBBJSCLogged) {
+        gBBJSCLogged = 1;
+        BBLog(@"[jsc] init handle=%p utf8=%p chars=%p", gBBJSCHandle, gBBRealUTF8, gBBRealChars);
+    }
+}
+
+// 生成「P1/P2 补丁 + 末尾追加 bootstrap」的 UTF-8 缓冲；返回 malloc 内存（调用方 free），*outLen 为长度
+static char *BBMakePatchedJS(const uint8_t *raw, size_t n, size_t *outLen) {
+    if (!raw || n < (size_t)kGateMin || n > (size_t)kGateMax) return NULL;
+    if (BBMemmem(raw, n, "__bbSpeedBoot", 14) != NULL) return NULL;
+    if (BBMemmem(raw, n, "gmssbo6q", 8) == NULL && BBMemmem(raw, n, "__tt_define__", 14) == NULL) return NULL;
+    size_t blen = strlen(kBBBootstrap);
+    char *buf = (char *)malloc(n + blen + 2);
+    if (!buf) return NULL;
+    memcpy(buf, raw, n);
+    int res = BBPatchMem((uint8_t *)buf, n);
+    size_t off = n;
+    if (off == 0 || buf[off - 1] != '\n') buf[off++] = '\n';
+    memcpy(buf + off, kBBBootstrap, blen);
+    off += blen;
+    buf[off] = 0;
+    *outLen = off;
+    gBBJscHits++;
+    if (gBBJscHits <= 8) {
+        BBLog(@"[jsc] patch+boot raw=%zu res=%d → out=%zu (jscHits=%d)", n, res, off, gBBJscHits);
+    }
+    return buf;
+}
+
+static BBJSStringRef BBJSC_UTF8(const char *str) {
+    if (!gBBRealUTF8) BBJSCInit();
+    if (!gBBRealUTF8) return NULL;
+    if (str) {
+        size_t n = strlen(str);
+        if (n >= (size_t)kGateMin && n <= (size_t)kGateMax) {
+            size_t outLen = 0;
+            char *buf = BBMakePatchedJS((const uint8_t *)str, n, &outLen);
+            if (buf) {
+                BBJSStringRef out = gBBRealUTF8(buf);
+                free(buf);
+                if (out) return out;
+            }
+        }
+    }
+    return gBBRealUTF8(str);
+}
+
+static const BBJSChar *BBMemmemU16(const BBJSChar *p, size_t n, const char *ascii) {
+    size_t m = strlen(ascii);
+    if (m == 0 || m >= 64 || n < m) return NULL;
+    BBJSChar pat[64];
+    for (size_t i = 0; i < m; i++) pat[i] = (BBJSChar)(unsigned char)ascii[i];
+    size_t pb = m * 2;
+    const uint8_t *h = (const uint8_t *)p;
+    size_t total = n * 2;
+    for (size_t i = 0; i + pb <= total; i += 2) {
+        if (h[i] == ((const uint8_t *)pat)[0] && memcmp(h + i, pat, pb) == 0) return p + (i / 2);
+    }
+    return NULL;
+}
+
+static BBJSStringRef BBJSC_Chars(const BBJSChar *chars, size_t length) {
+    if (!gBBRealChars) BBJSCInit();
+    if (!gBBRealChars) return NULL;
+    if (chars && length >= (size_t)kGateMin && length <= (size_t)kGateMax) {
+        // 粗筛：UTF-16 中必须含 game.js 特征串，且尚未追加 bootstrap
+        if (BBMemmemU16(chars, length, "gmssbo6q") != NULL && BBMemmemU16(chars, length, "__bbSpeedBoot") == NULL) {
+            @autoreleasepool {
+                NSData *d16 = [NSData dataWithBytesNoCopy:(void *)chars length:length * 2 freeWhenDone:NO];
+                NSString *s16 = [[NSString alloc] initWithData:d16 encoding:NSUTF16LittleEndianStringEncoding];
+                NSData *u8 = [s16 dataUsingEncoding:NSUTF8StringEncoding];
+                if (u8 && u8.length > 0) {
+                    size_t outLen = 0;
+                    char *buf = BBMakePatchedJS((const uint8_t *)u8.bytes, u8.length, &outLen);
+                    if (buf) {
+                        BBJSStringRef out = gBBRealUTF8(buf);
+                        free(buf);
+                        if (out) return out;
+                    }
+                }
+            }
+        }
+    }
+    return gBBRealChars(chars, length);
+}
+
+#define BB_INTERPOSE(replacement, replacee) \
+    __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
+    _bb_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
+        (const void *)(unsigned long)&replacement, (const void *)(unsigned long)&replacee };
+
+BB_INTERPOSE(BBJSC_UTF8, JSStringCreateWithUTF8CString)
+BB_INTERPOSE(BBJSC_Chars, JSStringCreateWithCharacters)
 
 // 统一参数入口：NSString / NSData 都能处理
 static id BBTryPatchArg(NSString *tag, id obj) {
@@ -668,10 +770,10 @@ static void BBInstallHooksOnce(void) {
 static void BBTick(int n) {
     if (n <= 0) return;
     @try {
-        int ok = 0, pc = 0, br = 0;
-        @synchronized (gBBLock) { ok = gBBHookOK; pc = gBBPatchCnt; br = gBBBigReads; }
-        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d",
-              (long)(time(NULL) - gBBCtorTime), ok, pc, br);
+        int ok = 0, pc = 0, br = 0, jh = 0;
+        @synchronized (gBBLock) { ok = gBBHookOK; pc = gBBPatchCnt; br = gBBBigReads; jh = gBBJscHits; }
+        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d",
+              (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh);
     } @catch (NSException *e) { }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
@@ -692,10 +794,11 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v29 (ban patch + speed panel, continuous clock) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v30 (in-place ban patch + JSC-level speed inject) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
+        BBJSCInit();
         BBInstallHooksOnce();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             BBInstallHooksOnce();
