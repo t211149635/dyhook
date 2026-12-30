@@ -184,7 +184,7 @@ static const char kBBBootstrap[] =
     "    if (!panel || !panel.isValid) return;\n"
     "    var vs = cc.director.getVisibleSize();\n"
     "    var px = panel.x, py = panel.y;\n"
-    "    if (px < 0 || py < 0) { px = vs.width - 112; py = vs.height - 46; }\n"
+    "    panel.setContentSize(W, H);                                        \n"
     "    panel.setPosition(Math.max(60, Math.min(vs.width - 60, px)), Math.max(40, Math.min(vs.height - 40, py)));\n"
     "    var kids = panel.children.slice();\n"
     "    panel.removeAllChildren();\n"
