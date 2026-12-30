@@ -154,6 +154,8 @@ static const char kBBBootstrap[] =
     "    l.string = s;\n"
     "    l.fontSize = size;\n"
     "    l.lineHeight = size + 2;\n"
+    "    l.horizontalAlign = cc.Label.HorizontalAlign.CENTER;\n"
+    "    l.verticalAlign = cc.Label.VerticalAlign.CENTER;\n"
     "    l.color = color || new cc.Color(255, 255, 255, 255);\n"
     "    parent.addChild(n);\n"
     "    return n;\n"
