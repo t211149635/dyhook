@@ -1,4 +1,4 @@
-// BanBypass.m v30 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v31 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -80,207 +80,354 @@ static const size_t kP2Off = 2315428;
 
 // v29: 追加到 game.js 末尾的变速 + 悬浮窗 JS（由 E:/shouqiao/tmp/emul/bb_speed_panel.js 生成）
 static const char kBBBootstrap[] =
-    ";(function(){\n"
-    "  var G = (typeof globalThis !== 'undefined') ? globalThis : (typeof window !== 'undefined' ? window : this);\n"
-    "  if (G.__bbSpeedBoot) return;\n"
-    "  G.__bbSpeedBoot = 1;\n"
-    "\n"
-    "  // ---------- 平滑虚拟时钟：只加速 JS 时间流，不做时间跳变 ----------\n"
-    "  // 关键：performance.now 必须与原生值连续（Cocos 引擎在 game.js 之前已取过原生时钟），\n"
-    "  // 否则首帧 dt 会变成大负数导致卡死在加载 100%。\n"
-    "  var SP = 1;\n"
-    "  try {\n"
-    "    var sv = parseFloat(G.localStorage && G.localStorage.getItem('bb_speed'));\n"
-    "    if (sv >= 0.25 && sv <= 8) SP = sv;\n"
-    "  } catch (e) {}\n"
-    "  var realDate = Date.now.bind(Date);\n"
-    "  var realPerf = (typeof performance !== 'undefined' && performance.now) ? performance.now.bind(performance) : null;\n"
-    "\n"
-    "  var rDateLast = realDate(), vDate = rDateLast;\n"
-    "  var rPerf0 = realPerf ? realPerf() : 0;\n"
-    "  var rPerfLast = rPerf0, vPerf = rPerf0;\n"
-    "  function tick() {\n"
-    "    var r = realDate(), dt = r - rDateLast;\n"
-    "    if (dt < 0) dt = 0;\n"
-    "    if (dt > 500) dt = 500;   // 后台唤醒/卡顿时不产生时间跳变\n"
-    "    rDateLast = r;\n"
-    "    vDate += dt * SP;\n"
-    "    if (realPerf) {\n"
-    "      var p = realPerf(), dp = p - rPerfLast;\n"
-    "      if (dp < 0) dp = 0;\n"
-    "      if (dp > 500) dp = 500;\n"
-    "      rPerfLast = p;\n"
-    "      vPerf += dp * SP;\n"
-    "    }\n"
-    "  }\n"
-    "  try { Date.now = function(){ tick(); return Math.floor(vDate); }; } catch (e) {}\n"
-    "  if (realPerf) {\n"
-    "    try {\n"
-    "      performance.now = function(){ tick(); return vPerf; };\n"
-    "    } catch (e) {}\n"
-    "  }\n"
-    "  var raf = G.requestAnimationFrame ? G.requestAnimationFrame.bind(G) : null;\n"
-    "  if (raf) {\n"
-    "    G.requestAnimationFrame = function(cb) {\n"
-    "      return raf(function() { tick(); return cb(vPerf); });\n"
-    "    };\n"
-    "  }\n"
-    "  function clampSpeed(s) {\n"
-    "    s = Number(s);\n"
-    "    if (!isFinite(s)) s = 1;\n"
-    "    return Math.round(Math.max(0.25, Math.min(8, s)) * 4) / 4;\n"
-    "  }\n"
-    "  function setSpeed(s) {\n"
-    "    SP = clampSpeed(s);\n"
-    "    G.__bbSpeed = SP;\n"
-    "    try { G.localStorage && G.localStorage.setItem('bb_speed', String(SP)); } catch (e) {}\n"
-    "    if (lbl && CC) {\n"
-    "      try { lbl.getComponent(CC.Label).string = 'SPD ' + (SP === Math.floor(SP) ? SP.toFixed(0) : SP.toFixed(2).replace(/0$/, '')) + 'x'; } catch (e) {}\n"
-    "    }\n"
-    "    return SP;\n"
-    "  }\n"
-    "  G.__bbSetSpeed = setSpeed;\n"
-    "  G.__bbGetSpeed = function(){ return SP; };\n"
-    "  setSpeed(SP);\n"
-    "\n"
-    "  // ---------- Cocos 2.x 悬浮窗 ----------\n"
-    "  var CC = null, panel = null, lbl = null, collapsed = false, holdTimer = null, initTimer = null;\n"
-    "  function getCC() {\n"
-    "    if (G.cc && G.cc.director) return G.cc;\n"
-    "    try {\n"
-    "      if (G.System && G.System.get) {\n"
-    "        var m = G.System.get('cc');\n"
-    "        if (m && m.director) return m;\n"
-    "      }\n"
-    "    } catch (e) {}\n"
-    "    return null;\n"
-    "  }\n"
-    "  function box(cc, parent, w, h, x, y, r, g, b, a) {\n"
-    "    var n = new cc.Node();\n"
-    "    n.setAnchorPoint(cc.v2(0.5, 0.5));\n"
-    "    n.setPosition(x, y);\n"
-    "    n.setContentSize(w, h);\n"
-    "    var gr = n.addComponent(cc.Graphics);\n"
-    "    gr.rect(-w / 2, -h / 2, w, h);\n"
-    "    gr.fillColor = new cc.Color(r, g, b, a == null ? 255 : a);\n"
-    "    gr.fill();\n"
-    "    parent.addChild(n);\n"
-    "    return n;\n"
-    "  }\n"
-    "  function text(cc, parent, s, size, x, y, color) {\n"
-    "    var n = new cc.Node();\n"
-    "    n.setAnchorPoint(cc.v2(0.5, 0.5));\n"
-    "    n.setPosition(x, y);\n"
-    "    var l = n.addComponent(cc.Label);\n"
-    "    l.string = s;\n"
-    "    l.fontSize = size;\n"
-    "    l.lineHeight = size + 2;\n"
-    "    l.horizontalAlign = cc.Label.HorizontalAlign.CENTER;\n"
-    "    l.verticalAlign = cc.Label.VerticalAlign.CENTER;\n"
-    "    l.color = color || new cc.Color(255, 255, 255, 255);\n"
-    "    parent.addChild(n);\n"
-    "    return n;\n"
-    "  }\n"
-    "  function stopEv(e) {\n"
-    "    try { e.stopPropagation(); } catch (err) {}\n"
-    "  }\n"
-    "  function bindBtn(cc, node, onTap, onHold) {\n"
-    "    node.on(cc.Node.EventType.TOUCH_START, function(e) {\n"
-    "      stopEv(e);\n"
-    "      onTap();\n"
-    "      if (onHold) {\n"
-    "        clearInterval(holdTimer);\n"
-    "        holdTimer = setInterval(onHold, 130);\n"
-    "      }\n"
-    "    }, node);\n"
-    "    var end = function(e) {\n"
-    "      stopEv(e);\n"
-    "      clearInterval(holdTimer);\n"
-    "      holdTimer = null;\n"
-    "    };\n"
-    "    node.on(cc.Node.EventType.TOUCH_END, end, node);\n"
-    "    node.on(cc.Node.EventType.TOUCH_CANCEL, end, node);\n"
-    "  }\n"
-    "  function layout(cc) {\n"
-    "    if (!panel || !panel.isValid) return;\n"
-    "    var vs = cc.director.getVisibleSize();\n"
-    "    var px = panel.x, py = panel.y;\n"
-    "    var W = collapsed ? 54 : 216, H = 44;\n"
-    "    panel.setContentSize(W, H);\n"
-    "    panel.setPosition(Math.max(60, Math.min(vs.width - 60, px)), Math.max(40, Math.min(vs.height - 40, py)));\n"
-    "    var kids = panel.children.slice();\n"
-    "    panel.removeAllChildren();\n"
-    "    for (var i = 0; i < kids.length; i++) kids[i].destroy();\n"
-    "    lbl = null;\n"
-    "    box(cc, panel, W, H, 0, 0, 12, 18, 24, 215);\n"
-    "    if (collapsed) {\n"
-    "      var openBtn = box(cc, panel, 46, 36, 0, 0, 28, 150, 40, 255);\n"
-    "      text(cc, openBtn, 'SPD', 15, 0, 0, new cc.Color(255, 255, 255, 255));\n"
-    "      bindBtn(cc, openBtn, function(){ collapsed = false; layout(cc); });\n"
-    "    } else {\n"
-    "      var minus = box(cc, panel, 38, 34, -84, 0, 44, 52, 62, 255);\n"
-    "      text(cc, minus, '-', 24, 0, 0);\n"
-    "      bindBtn(cc, minus, function(){ setSpeed(SP - 0.25); }, function(){ setSpeed(SP - 0.25); });\n"
-    "\n"
-    "      lbl = text(cc, panel, 'SPD ' + (SP === Math.floor(SP) ? SP.toFixed(0) : SP.toFixed(2).replace(/0$/, '')) + 'x',\n"
-    "                 18, -18, 0, new cc.Color(120, 255, 160, 255));\n"
-    "\n"
-    "      var plus = box(cc, panel, 38, 34, 48, 0, 44, 52, 62, 255);\n"
-    "      text(cc, plus, '+', 24, 0, 0);\n"
-    "      bindBtn(cc, plus, function(){ setSpeed(SP + 0.25); }, function(){ setSpeed(SP + 0.25); });\n"
-    "\n"
-    "      var fold = box(cc, panel, 38, 34, 88, 0, 60, 60, 70, 255);\n"
-    "      text(cc, fold, 'v', 20, 0, 0);\n"
-    "      bindBtn(cc, fold, function(){ collapsed = true; layout(cc); });\n"
-    "\n"
-    "      // 拖动区（透明，触摸冒泡到 panel 实现拖动）\n"
-    "      box(cc, panel, 92, 34, -18, 0, 0, 0, 0, 0);\n"
-    "    }\n"
-    "  }\n"
-    "  function buildPanel(cc) {\n"
-    "    if (panel && panel.isValid) return;\n"
-    "    var scene = cc.director.getRunningScene();\n"
-    "    if (!scene) return;\n"
-    "    try {\n"
-    "      panel = new cc.Node('BB_SpeedPanel');\n"
-    "      panel.setAnchorPoint(cc.v2(0.5, 0.5));\n"
-    "      scene.addChild(panel, 999999);\n"
-    "      var vs = cc.director.getVisibleSize();\n"
-    "      panel.setPosition(vs.width - 120, vs.height - 46);\n"
-    "      var dragging = false, lastX = 0, lastY = 0;\n"
-    "      panel.on(cc.Node.EventType.TOUCH_START, function(e) {\n"
-    "        stopEv(e);\n"
-    "        dragging = true;\n"
-    "        lastX = e.getStartLocation().x;\n"
-    "        lastY = e.getStartLocation().y;\n"
-    "      }, panel);\n"
-    "      panel.on(cc.Node.EventType.TOUCH_MOVE, function(e) {\n"
-    "        if (!dragging) return;\n"
-    "        stopEv(e);\n"
-    "        var loc = e.getLocation();\n"
-    "        panel.x += loc.x - lastX;\n"
-    "        panel.y += loc.y - lastY;\n"
-    "        lastX = loc.x; lastY = loc.y;\n"
-    "      }, panel);\n"
-    "      panel.on(cc.Node.EventType.TOUCH_END, function(e){ stopEv(e); dragging = false; }, panel);\n"
-    "      panel.on(cc.Node.EventType.TOUCH_CANCEL, function(e){ stopEv(e); dragging = false; }, panel);\n"
-    "      layout(cc);\n"
-    "    } catch (e) {\n"
-    "      try { if (panel) panel.destroy(); } catch (x) {}\n"
-    "      panel = null;\n"
-    "    }\n"
-    "  }\n"
-    "  function tryInit() {\n"
-    "    if (panel && panel.isValid) {\n"
-    "      if (initTimer) { clearInterval(initTimer); initTimer = null; }\n"
-    "      return;\n"
-    "    }\n"
-    "    CC = getCC();\n"
-    "    if (CC) buildPanel(CC);\n"
-    "  }\n"
-    "  tryInit();\n"
-    "  if (G.setInterval) initTimer = G.setInterval(tryInit, 500);\n"
-    "})();\n"
+    ";(function(){\n"
+    "  var G = (typeof globalThis !== 'undefined') ? globalThis : (typeof window !== 'undefined' ? window : this);\n"
+    "  if (G.__bbSpeedBoot) return;\n"
+    "  G.__bbSpeedBoot = 1;\n"
+    "\n"
+    "  // ---------- 平滑虚拟时钟：只加速 JS 时间流，不做时间跳变 ----------\n"
+    "  // performance.now 必须与原生值连续（Cocos 引擎在 game.js 之前已取过原生时钟），\n"
+    "  // 否则首帧 dt 会变成大负数导致卡死在加载 100%。\n"
+    "  var SP = 1;\n"
+    "  try {\n"
+    "    var sv = parseFloat(G.localStorage && G.localStorage.getItem('bb_speed'));\n"
+    "    if (sv >= 0.25 && sv <= 8) SP = sv;\n"
+    "  } catch (e) {}\n"
+    "  var realDate = Date.now.bind(Date);\n"
+    "  var perfObj = (typeof performance !== 'undefined') ? performance : (G.performance || null);\n"
+    "  var realPerf = (perfObj && perfObj.now) ? perfObj.now.bind(perfObj) : null;\n"
+    "\n"
+    "  var rDateLast = realDate(), vDate = rDateLast;\n"
+    "  var rPerf0 = realPerf ? realPerf() : 0;\n"
+    "  var rPerfLast = rPerf0, vPerf = rPerf0;\n"
+    "  function tick() {\n"
+    "    var r = realDate(), dt = r - rDateLast;\n"
+    "    if (dt < 0) dt = 0;\n"
+    "    if (dt > 500) dt = 500;   // 后台唤醒/卡顿时不产生时间跳变\n"
+    "    rDateLast = r;\n"
+    "    vDate += dt * SP;\n"
+    "    if (realPerf) {\n"
+    "      var p = realPerf(), dp = p - rPerfLast;\n"
+    "      if (dp < 0) dp = 0;\n"
+    "      if (dp > 500) dp = 500;\n"
+    "      rPerfLast = p;\n"
+    "      vPerf += dp * SP;\n"
+    "    }\n"
+    "  }\n"
+    "  function defProp(obj, key, fn) {\n"
+    "    if (!obj) return;\n"
+    "    try { obj[key] = fn; } catch (e) {}\n"
+    "    try {\n"
+    "      if (obj[key] !== fn) Object.defineProperty(obj, key, { configurable: true, writable: true, enumerable: false, value: fn });\n"
+    "    } catch (e) {}\n"
+    "  }\n"
+    "  defProp(Date, 'now', function(){ tick(); return Math.floor(vDate); });\n"
+    "  if (perfObj) defProp(perfObj, 'now', function(){ tick(); return vPerf; });\n"
+    "  var raf = G.requestAnimationFrame ? G.requestAnimationFrame.bind(G) : null;\n"
+    "  if (raf) {\n"
+    "    defProp(G, 'requestAnimationFrame', function(cb) {\n"
+    "      return raf(function() { tick(); return cb(vPerf); });\n"
+    "    });\n"
+    "  }\n"
+    "\n"
+    "  function clampSpeed(s) {\n"
+    "    s = Number(s);\n"
+    "    if (!isFinite(s)) s = 1;\n"
+    "    return Math.round(Math.max(0.25, Math.min(8, s)) * 4) / 4;\n"
+    "  }\n"
+    "  function fmtSpeed(s) {\n"
+    "    return 'SPD ' + (s === Math.floor(s) ? s.toFixed(0) : s.toFixed(2).replace(/0$/, '')) + 'x';\n"
+    "  }\n"
+    "  var lblComp = null;\n"
+    "  function setSpeed(s) {\n"
+    "    SP = clampSpeed(s);\n"
+    "    G.__bbSpeed = SP;\n"
+    "    try { G.localStorage && G.localStorage.setItem('bb_speed', String(SP)); } catch (e) {}\n"
+    "    try { if (lblComp) lblComp.string = fmtSpeed(SP); } catch (e) {}\n"
+    "    return SP;\n"
+    "  }\n"
+    "  G.__bbSetSpeed = setSpeed;\n"
+    "  G.__bbGetSpeed = function(){ return SP; };\n"
+    "  setSpeed(SP);\n"
+    "\n"
+    "  // ---------- 悬浮窗（Cocos Creator 3.x 为主，兼容 2.x） ----------\n"
+    "  var CC = null, panel = null, panelScene = null, collapsed = false, holdTimer = null, initTimer = null;\n"
+    "  var dbg = { boot: 1, cc: 0, panel: 0, v3: 0, err: '' };\n"
+    "  G.__bbDbg = dbg;\n"
+    "\n"
+    "  function getCC() {\n"
+    "    try {\n"
+    "      if (G.cc && (G.cc.director || G.cc.view)) return G.cc;\n"
+    "      if (G.cclegacy && (G.cclegacy.director || G.cclegacy.view)) return G.cclegacy;\n"
+    "      if (G.System && G.System.get) {\n"
+    "        var m = G.System.get('cc');\n"
+    "        if (m && (m.director || m.view)) return m;\n"
+    "      }\n"
+    "    } catch (e) {}\n"
+    "    return null;\n"
+    "  }\n"
+    "  function isV3(cc) {\n"
+    "    try { return !!(cc.UITransform || (cc.Layers && cc.Layers.Enum)); } catch (e) { return false; }\n"
+    "  }\n"
+    "  function uiLayerOf(cc) {\n"
+    "    try {\n"
+    "      if (cc.Layers && cc.Layers.Enum) {\n"
+    "        var v = cc.Layers.Enum.UI_2D;\n"
+    "        if (typeof v === 'number') return v;\n"
+    "      }\n"
+    "    } catch (e) {}\n"
+    "    return 1 << 25;\n"
+    "  }\n"
+    "  function ensureUT(cc, n) {\n"
+    "    if (!isV3(cc)) return null;\n"
+    "    try {\n"
+    "      var UT = cc.UITransform;\n"
+    "      if (!UT || !n) return null;\n"
+    "      var ut = n.getComponent ? n.getComponent(UT) : null;\n"
+    "      if (!ut && n.addComponent) ut = n.addComponent(UT);\n"
+    "      return ut;\n"
+    "    } catch (e) { return null; }\n"
+    "  }\n"
+    "  function mkNode(cc, name) {\n"
+    "    var n = new cc.Node(name || '');\n"
+    "    ensureUT(cc, n);\n"
+    "    return n;\n"
+    "  }\n"
+    "  function setAnchor(cc, n, x, y) {\n"
+    "    var ut = ensureUT(cc, n);\n"
+    "    if (ut && ut.setAnchorPoint) { try { ut.setAnchorPoint(x, y); return; } catch (e) {} }\n"
+    "    try { if (n.setAnchorPoint) n.setAnchorPoint(x, y); } catch (e) {}\n"
+    "  }\n"
+    "  function setSize(cc, n, w, h) {\n"
+    "    var ut = ensureUT(cc, n);\n"
+    "    if (ut && ut.setContentSize) { try { ut.setContentSize(w, h); return; } catch (e) {} }\n"
+    "    try { if (n.setContentSize) n.setContentSize(w, h); } catch (e) {}\n"
+    "  }\n"
+    "  function setLayer(cc, n) {\n"
+    "    if (!isV3(cc)) return;\n"
+    "    try { n.layer = uiLayerOf(cc); } catch (e) {}\n"
+    "  }\n"
+    "  function setLayerTree(cc, n) {\n"
+    "    setLayer(cc, n);\n"
+    "    var ch = (n && n.children) || [];\n"
+    "    for (var i = 0; i < ch.length; i++) setLayerTree(cc, ch[i]);\n"
+    "  }\n"
+    "  function getXY(cc, n) {\n"
+    "    try {\n"
+    "      if (n && n.getPosition) { var p = n.getPosition(); return { x: p.x, y: p.y }; }\n"
+    "    } catch (e) {}\n"
+    "    try { return { x: n.x || 0, y: n.y || 0 }; } catch (e2) { return { x: 0, y: 0 }; }\n"
+    "  }\n"
+    "  function setXY(cc, n, x, y) {\n"
+    "    try { n.setPosition(x, y, 0); return; } catch (e) {}\n"
+    "    try { n.setPosition(x, y); return; } catch (e2) {}\n"
+    "    try { n.x = x; n.y = y; } catch (e3) {}\n"
+    "  }\n"
+    "  function curScene(cc) {\n"
+    "    try {\n"
+    "      if (cc.director) {\n"
+    "        if (cc.director.getRunningScene) { var s = cc.director.getRunningScene(); if (s) return s; }\n"
+    "        if (cc.director.getScene) { var s2 = cc.director.getScene(); if (s2) return s2; }\n"
+    "      }\n"
+    "    } catch (e) {}\n"
+    "    return null;\n"
+    "  }\n"
+    "  function findCanvas(cc, scene) {\n"
+    "    if (!scene) return null;\n"
+    "    try {\n"
+    "      var stack = [scene], guard = 0;\n"
+    "      while (stack.length && guard++ < 4000) {\n"
+    "        var n = stack.pop();\n"
+    "        if (!n) continue;\n"
+    "        try {\n"
+    "          if (cc.Canvas && n.getComponent && n.getComponent(cc.Canvas)) return n;\n"
+    "        } catch (e) {}\n"
+    "        var ch = n.children || [];\n"
+    "        for (var i = 0; i < ch.length; i++) stack.push(ch[i]);\n"
+    "      }\n"
+    "    } catch (e) {}\n"
+    "    return null;\n"
+    "  }\n"
+    "  function visSize(cc) {\n"
+    "    var v = null;\n"
+    "    try { if (cc.view && cc.view.getVisibleSize) v = cc.view.getVisibleSize(); } catch (e) {}\n"
+    "    if (!v || !v.width || !v.height) { try { if (cc.director && cc.director.getVisibleSize) v = cc.director.getVisibleSize(); } catch (e) {} }\n"
+    "    if (!v || !v.width || !v.height) { try { if (cc.winSize && cc.winSize.width) v = cc.winSize; } catch (e) {} }\n"
+    "    if (!v || !v.width || !v.height) { try { if (cc.screen && cc.screen.windowSize && cc.screen.windowSize.width) v = cc.screen.windowSize; } catch (e) {} }\n"
+    "    if (!v || !v.width || !v.height) v = { width: 960, height: 640 };\n"
+    "    return { width: v.width, height: v.height };\n"
+    "  }\n"
+    "  function stopEv(e) { try { e.stopPropagation(); } catch (err) {} }\n"
+    "  function evLoc(e) {\n"
+    "    try { if (e && e.getUILocation) return e.getUILocation(); } catch (err) {}\n"
+    "    try { if (e && e.getLocation) return e.getLocation(); } catch (err) {}\n"
+    "    return { x: 0, y: 0 };\n"
+    "  }\n"
+    "  function bindBtn(cc, node, onTap, onHold) {\n"
+    "    try {\n"
+    "      var ET = cc.Node.EventType;\n"
+    "      node.on(ET.TOUCH_START, function(e) {\n"
+    "        stopEv(e);\n"
+    "        onTap();\n"
+    "        if (onHold) {\n"
+    "          if (holdTimer) clearInterval(holdTimer);\n"
+    "          holdTimer = setInterval(onHold, 130);\n"
+    "        }\n"
+    "      }, node);\n"
+    "      var end = function(e) {\n"
+    "        stopEv(e);\n"
+    "        if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }\n"
+    "      };\n"
+    "      node.on(ET.TOUCH_END, end, node);\n"
+    "      node.on(ET.TOUCH_CANCEL, end, node);\n"
+    "    } catch (err) {}\n"
+    "  }\n"
+    "  function makeBox(cc, parent, w, h, x, y, r, g, b, a) {\n"
+    "    var n = mkNode(cc, 'bb_box');\n"
+    "    setAnchor(cc, n, 0.5, 0.5);\n"
+    "    setSize(cc, n, w, h);\n"
+    "    setXY(cc, n, x, y);\n"
+    "    setLayer(cc, n);\n"
+    "    var gr = null;\n"
+    "    try { if (cc.Graphics) gr = n.addComponent(cc.Graphics); } catch (e) {}\n"
+    "    if (gr) {\n"
+    "      try {\n"
+    "        gr.rect(-w / 2, -h / 2, w, h);\n"
+    "        gr.fillColor = new cc.Color(r, g, b, a == null ? 255 : a);\n"
+    "        gr.fill();\n"
+    "      } catch (e) {}\n"
+    "    }\n"
+    "    if (parent && parent.addChild) parent.addChild(n);\n"
+    "    return n;\n"
+    "  }\n"
+    "  function makeText(cc, parent, s, size, x, y, w, h, color) {\n"
+    "    var n = mkNode(cc, 'bb_txt');\n"
+    "    setAnchor(cc, n, 0.5, 0.5);\n"
+    "    setSize(cc, n, w, h);\n"
+    "    setXY(cc, n, x, y);\n"
+    "    setLayer(cc, n);\n"
+    "    var l = null;\n"
+    "    try { if (cc.Label) l = n.addComponent(cc.Label); } catch (e) {}\n"
+    "    if (l) {\n"
+    "      try { l.string = s; } catch (e) {}\n"
+    "      try { l.fontSize = size; l.lineHeight = size + 2; } catch (e) {}\n"
+    "      try {\n"
+    "        var HA = null;\n"
+    "        if (cc.Label && cc.Label.HorizontalAlign) HA = cc.Label.HorizontalAlign;\n"
+    "        else if (cc.HorizontalTextAlignment) HA = cc.HorizontalTextAlignment;\n"
+    "        if (HA) {\n"
+    "          l.horizontalAlign = HA.CENTER;\n"
+    "          try { l.verticalAlign = HA.CENTER; } catch (e) {}\n"
+    "        }\n"
+    "      } catch (e) {}\n"
+    "      try { l.color = color || new cc.Color(255, 255, 255, 255); } catch (e) {}\n"
+    "    }\n"
+    "    if (parent && parent.addChild) parent.addChild(n);\n"
+    "    return { node: n, label: l };\n"
+    "  }\n"
+    "  function layout(cc) {\n"
+    "    if (!panel || !panel.isValid) return;\n"
+    "    try {\n"
+    "      var vs = visSize(cc);\n"
+    "      var pp = getXY(cc, panel);\n"
+    "      var W = collapsed ? 60 : 236, H = 46;\n"
+    "      setSize(cc, panel, W, H);\n"
+    "      var nx = Math.max(70, Math.min((vs.width || 960) - 70, pp.x));\n"
+    "      var ny = Math.max(50, Math.min((vs.height || 640) - 50, pp.y));\n"
+    "      setXY(cc, panel, nx, ny);\n"
+    "      var kids = (panel.children || []).slice();\n"
+    "      try { if (panel.removeAllChildren) panel.removeAllChildren(); } catch (e) {}\n"
+    "      for (var i = 0; i < kids.length; i++) { try { kids[i].destroy(); } catch (e) {} }\n"
+    "\n"
+    "      makeBox(cc, panel, W, H, 0, 0, 12, 18, 24, 225);\n"
+    "      lblComp = null;\n"
+    "      if (collapsed) {\n"
+    "        var openBtn = makeBox(cc, panel, 50, 38, 0, 0, 28, 150, 40, 255);\n"
+    "        makeText(cc, openBtn, 'SPD', 15, 0, 0, 50, 38, new cc.Color(255, 255, 255, 255));\n"
+    "        bindBtn(cc, openBtn, function(){ collapsed = false; layout(cc); });\n"
+    "      } else {\n"
+    "        var minus = makeBox(cc, panel, 40, 36, -92, 0, 44, 52, 62, 255);\n"
+    "        makeText(cc, minus, '-', 24, 0, 0, 40, 36, new cc.Color(255, 255, 255, 255));\n"
+    "        bindBtn(cc, minus, function(){ setSpeed(SP - 0.25); }, function(){ setSpeed(SP - 0.25); });\n"
+    "\n"
+    "        var t = makeText(cc, panel, fmtSpeed(SP), 18, -22, 0, 104, 36, new cc.Color(120, 255, 160, 255));\n"
+    "        lblComp = t.label;\n"
+    "\n"
+    "        var plus = makeBox(cc, panel, 40, 36, 46, 0, 44, 52, 62, 255);\n"
+    "        makeText(cc, plus, '+', 24, 0, 0, 40, 36, new cc.Color(255, 255, 255, 255));\n"
+    "        bindBtn(cc, plus, function(){ setSpeed(SP + 0.25); }, function(){ setSpeed(SP + 0.25); });\n"
+    "\n"
+    "        var fold = makeBox(cc, panel, 40, 36, 91, 0, 60, 60, 70, 255);\n"
+    "        makeText(cc, fold, 'v', 20, 0, 0, 40, 36, new cc.Color(255, 255, 255, 255));\n"
+    "        bindBtn(cc, fold, function(){ collapsed = true; layout(cc); });\n"
+    "      }\n"
+    "      setLayerTree(cc, panel);\n"
+    "    } catch (e) { dbg.err = 'layout:' + (e && e.message); }\n"
+    "  }\n"
+    "  function buildPanel(cc) {\n"
+    "    if (panel && panel.isValid) return;\n"
+    "    panel = null; lblComp = null;\n"
+    "    var scene = curScene(cc);\n"
+    "    if (!scene) return;\n"
+    "    var parent = findCanvas(cc, scene) || scene;\n"
+    "    try {\n"
+    "      var vs = visSize(cc);\n"
+    "      panel = mkNode(cc, 'BB_SpeedPanel');\n"
+    "      setAnchor(cc, panel, 0.5, 0.5);\n"
+    "      setLayer(cc, panel);\n"
+    "      if (parent.addChild) parent.addChild(panel);\n"
+    "      try { if (panel.setSiblingIndex && parent.children) panel.setSiblingIndex(parent.children.length - 1); } catch (e) {}\n"
+    "      setXY(cc, panel, (vs.width || 960) - 150, (vs.height || 640) - 56);\n"
+    "      setSize(cc, panel, 236, 46);\n"
+    "      var dragging = false, lastX = 0, lastY = 0;\n"
+    "      var ET = cc.Node.EventType;\n"
+    "      try {\n"
+    "        panel.on(ET.TOUCH_START, function(e) {\n"
+    "          stopEv(e);\n"
+    "          dragging = true;\n"
+    "          var loc = evLoc(e);\n"
+    "          lastX = loc.x; lastY = loc.y;\n"
+    "        }, panel);\n"
+    "        panel.on(ET.TOUCH_MOVE, function(e) {\n"
+    "          if (!dragging) return;\n"
+    "          stopEv(e);\n"
+    "          var loc = evLoc(e);\n"
+    "          var p = getXY(cc, panel);\n"
+    "          setXY(cc, panel, p.x + (loc.x - lastX), p.y + (loc.y - lastY));\n"
+    "          lastX = loc.x; lastY = loc.y;\n"
+    "        }, panel);\n"
+    "        panel.on(ET.TOUCH_END, function(e){ stopEv(e); dragging = false; }, panel);\n"
+    "        panel.on(ET.TOUCH_CANCEL, function(e){ stopEv(e); dragging = false; }, panel);\n"
+    "      } catch (e) {}\n"
+    "      panelScene = scene;\n"
+    "      layout(cc);\n"
+    "      dbg.panel = 1;\n"
+    "    } catch (e) {\n"
+    "      dbg.err = 'build:' + (e && e.message);\n"
+    "      try { if (panel) panel.destroy(); } catch (x) {}\n"
+    "      panel = null;\n"
+    "    }\n"
+    "  }\n"
+    "  function tryInit() {\n"
+    "    try {\n"
+    "      if (!CC) CC = getCC();\n"
+    "      if (!CC) return;\n"
+    "      dbg.cc = 1;\n"
+    "      dbg.v3 = isV3(CC) ? 1 : 0;\n"
+    "      var sc = curScene(CC);\n"
+    "      if (!sc) return;\n"
+    "      if (panel && panel.isValid) {\n"
+    "        if (panelScene === sc) return;\n"
+    "        try { panel.destroy(); } catch (e) {}\n"
+    "        panel = null; lblComp = null;\n"
+    "      }\n"
+    "      buildPanel(CC);\n"
+    "    } catch (e) { dbg.err = 'try:' + (e && e.message); }\n"
+    "  }\n"
+    "  tryInit();\n"
+    "  if (G.setInterval) initTimer = G.setInterval(tryInit, 500);\n"
+    "})();\n"
+    ""
     "";
 
 static const NSUInteger kGateMin = 4000000;
@@ -508,25 +655,40 @@ static id BBTryPatchString(NSString *tag, id r) {
 
 // ---------------- v30: JavaScriptCore 层注入（不改 game.js 长度） ----------------
 typedef const struct OpaqueJSString *BBJSStringRef;
+typedef const struct OpaqueJSContext *BBJSContextRef;
+typedef const struct OpaqueJSValue *BBJSValueRef;
 typedef unsigned short BBJSChar;
 extern BBJSStringRef JSStringCreateWithUTF8CString(const char *string);
 extern BBJSStringRef JSStringCreateWithCharacters(const BBJSChar *chars, size_t length);
+extern BBJSValueRef JSEvaluateScript(BBJSContextRef ctx, BBJSStringRef script, BBJSValueRef thisObject,
+                                     BBJSStringRef sourceURL, int startingLineNumber, BBJSValueRef *exception);
 
 static void *gBBJSCHandle = NULL;
 static BBJSStringRef (*gBBRealUTF8)(const char *) = NULL;
 static BBJSStringRef (*gBBRealChars)(const BBJSChar *, size_t) = NULL;
+static BBJSValueRef (*gBBRealEval)(BBJSContextRef, BBJSStringRef, BBJSValueRef, BBJSStringRef, int, BBJSValueRef *) = NULL;
+static size_t (*gBBStrLen)(BBJSStringRef) = NULL;
+static const BBJSChar *(*gBBStrChars)(BBJSStringRef) = NULL;
+static void (*gBBStrRelease)(BBJSStringRef) = NULL;
 static int gBBJSCLogged = 0;
+static int gBBJscEvalLogged = 0;
 
 static void BBJSCInit(void) {
-    if (gBBRealUTF8) return;
-    gBBJSCHandle = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore", RTLD_LAZY | RTLD_GLOBAL);
-    if (gBBJSCHandle) {
-        gBBRealUTF8 = (BBJSStringRef (*)(const char *))dlsym(gBBJSCHandle, "JSStringCreateWithUTF8CString");
-        gBBRealChars = (BBJSStringRef (*)(const BBJSChar *, size_t))dlsym(gBBJSCHandle, "JSStringCreateWithCharacters");
+    if (!gBBRealUTF8) {
+        gBBJSCHandle = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore", RTLD_LAZY | RTLD_GLOBAL);
+        if (gBBJSCHandle) {
+            gBBRealUTF8 = (BBJSStringRef (*)(const char *))dlsym(gBBJSCHandle, "JSStringCreateWithUTF8CString");
+            gBBRealChars = (BBJSStringRef (*)(const BBJSChar *, size_t))dlsym(gBBJSCHandle, "JSStringCreateWithCharacters");
+            gBBRealEval = (BBJSValueRef (*)(BBJSContextRef, BBJSStringRef, BBJSValueRef, BBJSStringRef, int, BBJSValueRef *))dlsym(gBBJSCHandle, "JSEvaluateScript");
+            gBBStrLen = (size_t (*)(BBJSStringRef))dlsym(gBBJSCHandle, "JSStringGetLength");
+            gBBStrChars = (const BBJSChar *(*)(BBJSStringRef))dlsym(gBBJSCHandle, "JSStringGetCharactersPtr");
+            gBBStrRelease = (void (*)(BBJSStringRef))dlsym(gBBJSCHandle, "JSStringRelease");
+        }
     }
     if (!gBBJSCLogged) {
         gBBJSCLogged = 1;
-        BBLog(@"[jsc] init handle=%p utf8=%p chars=%p", gBBJSCHandle, gBBRealUTF8, gBBRealChars);
+        BBLog(@"[jsc] init handle=%p utf8=%p chars=%p eval=%p slen=%p schars=%p",
+              gBBJSCHandle, gBBRealUTF8, gBBRealChars, gBBRealEval, gBBStrLen, gBBStrChars);
     }
 }
 
@@ -585,29 +747,63 @@ static const BBJSChar *BBMemmemU16(const BBJSChar *p, size_t n, const char *asci
     return NULL;
 }
 
+// UTF-16 源码 → 打补丁 + 追加 bootstrap → 新 JSString（返回 NULL 表示无需处理）
+static BBJSStringRef BBPatchU16AndMakeJSString(const BBJSChar *chars, size_t length) {
+    if (!gBBRealUTF8 || !chars) return NULL;
+    // 粗筛：UTF-16 中必须含 game.js 特征串，且尚未追加 bootstrap
+    if (BBMemmemU16(chars, length, "__bbSpeedBoot") != NULL) return NULL;
+    if (BBMemmemU16(chars, length, "gmssbo6q") == NULL) return NULL;
+    BBJSStringRef result = NULL;
+    @autoreleasepool {
+        NSData *d16 = [NSData dataWithBytesNoCopy:(void *)chars length:length * 2 freeWhenDone:NO];
+        NSString *s16 = [[NSString alloc] initWithData:d16 encoding:NSUTF16LittleEndianStringEncoding];
+        NSData *u8 = [s16 dataUsingEncoding:NSUTF8StringEncoding];
+        if (u8 && u8.length > 0) {
+            size_t outLen = 0;
+            char *buf = BBMakePatchedJS((const uint8_t *)u8.bytes, u8.length, &outLen);
+            if (buf) {
+                result = gBBRealUTF8(buf);
+                free(buf);
+            }
+        }
+    }
+    return result;
+}
+
 static BBJSStringRef BBJSC_Chars(const BBJSChar *chars, size_t length) {
     if (!gBBRealChars) BBJSCInit();
     if (!gBBRealChars) return NULL;
     if (chars && length >= (size_t)kGateMin && length <= (size_t)kGateMax) {
-        // 粗筛：UTF-16 中必须含 game.js 特征串，且尚未追加 bootstrap
-        if (BBMemmemU16(chars, length, "gmssbo6q") != NULL && BBMemmemU16(chars, length, "__bbSpeedBoot") == NULL) {
-            @autoreleasepool {
-                NSData *d16 = [NSData dataWithBytesNoCopy:(void *)chars length:length * 2 freeWhenDone:NO];
-                NSString *s16 = [[NSString alloc] initWithData:d16 encoding:NSUTF16LittleEndianStringEncoding];
-                NSData *u8 = [s16 dataUsingEncoding:NSUTF8StringEncoding];
-                if (u8 && u8.length > 0) {
-                    size_t outLen = 0;
-                    char *buf = BBMakePatchedJS((const uint8_t *)u8.bytes, u8.length, &outLen);
-                    if (buf) {
-                        BBJSStringRef out = gBBRealUTF8(buf);
-                        free(buf);
-                        if (out) return out;
+        BBJSStringRef out = BBPatchU16AndMakeJSString(chars, length);
+        if (out) return out;
+    }
+    return gBBRealChars(chars, length);
+}
+
+// v31 兜底：任何走 JSEvaluateScript 的大脚本（不论 JSString 由哪个 API 创建）都能注入
+static BBJSValueRef BBJSC_Eval(BBJSContextRef ctx, BBJSStringRef script, BBJSValueRef thisObject,
+                               BBJSStringRef sourceURL, int startingLineNumber, BBJSValueRef *exception) {
+    if (!gBBRealEval) BBJSCInit();
+    if (!gBBRealEval) return NULL;
+    if (script && gBBStrLen && gBBStrChars) {
+        size_t len = gBBStrLen(script);
+        if (len >= (size_t)kGateMin && len <= (size_t)kGateMax) {
+            const BBJSChar *chars = gBBStrChars(script);
+            if (chars) {
+                BBJSStringRef patched = BBPatchU16AndMakeJSString(chars, len);
+                if (patched) {
+                    if (!gBBJscEvalLogged) {
+                        gBBJscEvalLogged = 1;
+                        BBLog(@"[jsc] eval-hit len=%zu (jscHits=%d)", len, gBBJscHits);
                     }
+                    BBJSValueRef r = gBBRealEval(ctx, patched, thisObject, sourceURL, startingLineNumber, exception);
+                    if (gBBStrRelease) gBBStrRelease(patched);
+                    return r;
                 }
             }
         }
     }
-    return gBBRealChars(chars, length);
+    return gBBRealEval(ctx, script, thisObject, sourceURL, startingLineNumber, exception);
 }
 
 #define BB_INTERPOSE(replacement, replacee) \
@@ -617,10 +813,22 @@ static BBJSStringRef BBJSC_Chars(const BBJSChar *chars, size_t length) {
 
 BB_INTERPOSE(BBJSC_UTF8, JSStringCreateWithUTF8CString)
 BB_INTERPOSE(BBJSC_Chars, JSStringCreateWithCharacters)
+BB_INTERPOSE(BBJSC_Eval, JSEvaluateScript)
 
-// 统一参数入口：NSString / NSData 都能处理
+// 统一参数入口：NSString / NSData 都能处理（v31：首次遇到 4~20MB 大对象时记一条 [arg]，便于定位真实脚本入口）
 static id BBTryPatchArg(NSString *tag, id obj) {
     if (!obj) return obj;
+    @try {
+        NSUInteger len = 0;
+        if ([obj isKindOfClass:[NSString class]]) len = [(NSString *)obj length];
+        else if ([obj isKindOfClass:[NSData class]]) len = [(NSData *)obj length];
+        if (len >= kGateMin && len <= kGateMax) {
+            static int sArgLog = 0;
+            int n = 0;
+            @synchronized (gBBLock) { n = ++sArgLog; }
+            if (n <= 12) BBLog(@"[arg] tag=%@ cls=%@ len=%lu", tag, NSStringFromClass([obj class]), (unsigned long)len);
+        }
+    } @catch (NSException *e) { }
     if ([obj isKindOfClass:[NSString class]]) return BBTryPatchString(tag, obj);
     if ([obj isKindOfClass:[NSData class]]) return BBTryPatchData(tag, obj);
     return obj;
@@ -794,7 +1002,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v30 (in-place ban patch + JSC-level speed inject) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v31 (in-place ban patch + JSC string/eval speed inject + Cocos3.x panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
