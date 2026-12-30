@@ -1,4 +1,4 @@
-// BanBypass.m v31 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v32 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -58,6 +58,11 @@
 #import <fcntl.h>
 #import <execinfo.h>
 #import <dlfcn.h>
+#include <sys/time.h>
+#include <time.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <math.h>
 
 static NSRecursiveLock *gBBLock = nil;
 static NSString *gBBLogPath = nil;
@@ -811,9 +816,11 @@ static BBJSValueRef BBJSC_Eval(BBJSContextRef ctx, BBJSStringRef script, BBJSVal
     _bb_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
         (const void *)(unsigned long)&replacement, (const void *)(unsigned long)&replacee };
 
-BB_INTERPOSE(BBJSC_UTF8, JSStringCreateWithUTF8CString)
-BB_INTERPOSE(BBJSC_Chars, JSStringCreateWithCharacters)
-BB_INTERPOSE(BBJSC_Eval, JSEvaluateScript)
+// v32: 宿主小游戏运行时是 primjs(QuickJS)/Lynx，不走 JavaScriptCore，JSC interpose 永远命中不了
+// （v30 真机日志 jscHits=0 已证实）。这里全部停用，改为下方 v32 原生时间函数 interpose + 原生悬浮窗。
+// BB_INTERPOSE(BBJSC_UTF8, JSStringCreateWithUTF8CString)
+// BB_INTERPOSE(BBJSC_Chars, JSStringCreateWithCharacters)
+// BB_INTERPOSE(BBJSC_Eval, JSEvaluateScript)
 
 // 统一参数入口：NSString / NSData 都能处理（v31：首次遇到 4~20MB 大对象时记一条 [arg]，便于定位真实脚本入口）
 static id BBTryPatchArg(NSString *tag, id obj) {
@@ -950,6 +957,13 @@ BB_ENGINE(BDPStarkBusinessEngine, "engS")
 BB_ENGINE(BDPInteractGameBusinessEngine, "engI")
 BB_ENGINE(BDPAnnieAppBusinessEngine, "engA")
 
+// v32 前置声明（定义在下方原生变速/悬浮窗段）
+static void (*gO_bbAppear)(id, SEL, BOOL);
+static void (*gO_bbDisappear)(id, SEL, BOOL);
+static void BBH_VCAppear(id self, SEL _cmd, BOOL anim);
+static void BBH_VCDisappear(id self, SEL _cmd, BOOL anim);
+static void BBInitSpeed(void);
+
 static void BBInstallHooksOnce(void) {
     @synchronized (gBBLock) {
         // 主路径：完整明文返回点
@@ -971,7 +985,495 @@ static void BBInstallHooksOnce(void) {
         BBHookOne("BDPStarkBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPStarkBusinessEngine_eval, (void **)&gO_BDPStarkBusinessEngine_eval);
         BBHookOne("BDPInteractGameBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPInteractGameBusinessEngine_eval, (void **)&gO_BDPInteractGameBusinessEngine_eval);
         BBHookOne("BDPAnnieAppBusinessEngine", "evaluateScript:pageID:dest:completion:", (IMP)BBH_BDPAnnieAppBusinessEngine_eval, (void **)&gO_BDPAnnieAppBusinessEngine_eval);
+        // v32: 小游戏页面出现/消失时自动显示/隐藏原生变速悬浮窗
+        BBHookOne("UIViewController", "viewDidAppear:", (IMP)BBH_VCAppear, (void **)&gO_bbAppear);
+        BBHookOne("UIViewController", "viewDidDisappear:", (IMP)BBH_VCDisappear, (void **)&gO_bbDisappear);
     }
+}
+
+// ================= v32: 原生变速（时间函数 interpose）+ 原生悬浮窗 =================
+// 宿主小游戏运行时是 primjs(QuickJS)/Lynx（宿主二进制里是 primjs3jsc 符号，不是系统 JavaScriptCore），
+// 所以 v30/v31 在 JSC 层的注入永远命中不了（v30 日志 jscHits=0 已证实）。
+// v32 改成进程级时间函数拦截 + UIKit 原生悬浮窗：
+//   1) dyld __DATA,__interpose 接管 gettimeofday / clock_gettime / clock_gettime_nsec_np /
+//      mach_absolute_time / mach_continuous_time，按倍率拉伸时间；换倍率时重设基准，时间连续不跳变；
+//   2) 原生 UIKit 悬浮窗（右上角 SPD -/+ 折叠 可拖动，0.25x~8x，点数字复位 1x），
+//      倍率存 NSUserDefaults("BBSpeed")，下次进游戏自动恢复；
+//   3) 进入小游戏页面（BDPNativeGame*/BDPWKGame*/BDPGame*）自动显示，退出自动隐藏。
+
+typedef struct {
+    double sp;
+    int64_t wr;   // wall real base (us since epoch)
+    int64_t wv;   // wall virtual base (us)
+    int64_t mr;   // mono real base (ns)
+    int64_t mv;   // mono virtual base (ns)
+} BBSpeedSnap;
+
+static uint64_t gBBSpeedBits = 0x3FF0000000000000ULL; // double 1.0
+static int64_t gBBWallR = 0, gBBWallV = 0, gBBMonoR = 0, gBBMonoV = 0;
+static uint32_t gBBSpeedSeq = 0;
+static pthread_mutex_t gBBSetLock = PTHREAD_MUTEX_INITIALIZER;
+static int (*gBBRealGtod)(struct timeval *, void *) = NULL;
+static int (*gBBRealCg)(clockid_t, struct timespec *) = NULL;
+static uint64_t (*gBBRealNsecNp)(clockid_t) = NULL;
+static uint64_t (*gBBRealMachAbs)(void) = NULL;
+static uint64_t (*gBBRealMachCont)(void) = NULL;
+static mach_timebase_info_data_t gBBTimebase;
+static uint64_t gBBCntGtod = 0, gBBCntCg = 0, gBBCntNsec = 0, gBBCntMach = 0, gBBCntScaled = 0;
+static int gBBTimeInited = 0;
+
+static inline double BBSpeedNow(void) {
+    uint64_t b = __atomic_load_n(&gBBSpeedBits, __ATOMIC_RELAXED);
+    double d; memcpy(&d, &b, 8); return d;
+}
+static inline void BBSpeedStoreBits(double d) {
+    uint64_t b; memcpy(&b, &d, 8);
+    __atomic_store_n(&gBBSpeedBits, b, __ATOMIC_RELEASE);
+}
+
+static void BBSnapNow(BBSpeedSnap *o) {
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&gBBSpeedSeq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        o->sp = BBSpeedNow();
+        o->wr = __atomic_load_n(&gBBWallR, __ATOMIC_RELAXED);
+        o->wv = __atomic_load_n(&gBBWallV, __ATOMIC_RELAXED);
+        o->mr = __atomic_load_n(&gBBMonoR, __ATOMIC_RELAXED);
+        o->mv = __atomic_load_n(&gBBMonoV, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&gBBSpeedSeq, __ATOMIC_RELAXED) == s1) return;
+    }
+}
+static inline int64_t BBScaleWallUs(int64_t realUs, const BBSpeedSnap *o) {
+    if (o->sp == 1.0) return realUs;
+    double d = (double)(realUs - o->wr) * o->sp;
+    return o->wv + (int64_t)llround(d);
+}
+static inline int64_t BBScaleMonoNs(int64_t realNs, const BBSpeedSnap *o) {
+    if (o->sp == 1.0) return realNs;
+    double d = (double)(realNs - o->mr) * o->sp;
+    return o->mv + (int64_t)llround(d);
+}
+
+static inline uint64_t BBTicksToNs(uint64_t t) {
+    if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) return t;
+    return (uint64_t)(((__uint128_t)t * gBBTimebase.numer) / gBBTimebase.denom);
+}
+static inline uint64_t BBNsToTicks(uint64_t ns) {
+    if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) return ns;
+    return (uint64_t)(((__uint128_t)ns * gBBTimebase.denom) / gBBTimebase.numer);
+}
+
+static void BBLoadTimers(void) {
+    if (gBBRealGtod) return;
+    gBBRealGtod = (int (*)(struct timeval *, void *))dlsym(RTLD_DEFAULT, "gettimeofday");
+    gBBRealCg = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_DEFAULT, "clock_gettime");
+    gBBRealNsecNp = (uint64_t (*)(clockid_t))dlsym(RTLD_DEFAULT, "clock_gettime_nsec_np");
+    gBBRealMachAbs = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "mach_absolute_time");
+    gBBRealMachCont = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "mach_continuous_time");
+    mach_timebase_info(&gBBTimebase);
+    if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) {
+        gBBTimebase.numer = 125; gBBTimebase.denom = 3;
+    }
+}
+
+static int64_t BBRealWallUs(void) {
+    if (!gBBRealGtod) return 0;
+    struct timeval tv; memset(&tv, 0, sizeof(tv));
+    if (gBBRealGtod(&tv, NULL) != 0) return 0;
+    return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+}
+static int64_t BBRealMonoNs(void) {
+    if (gBBRealCg) {
+        struct timespec ts; memset(&ts, 0, sizeof(ts));
+        if (gBBRealCg(CLOCK_MONOTONIC, &ts) == 0)
+            return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    }
+    if (gBBRealMachAbs) return (int64_t)BBTicksToNs(gBBRealMachAbs());
+    return 0;
+}
+
+static int BBGtod(struct timeval *tv, void *tz) {
+    if (!gBBRealGtod) BBLoadTimers();
+    if (!gBBRealGtod) return -1;
+    struct timeval real; memset(&real, 0, sizeof(real));
+    int r = gBBRealGtod(tv ? &real : NULL, tz);
+    if (!tv || r != 0) return r;
+    __atomic_fetch_add(&gBBCntGtod, 1, __ATOMIC_RELAXED);
+    BBSpeedSnap o; BBSnapNow(&o);
+    if (o.sp != 1.0) {
+        int64_t ru = (int64_t)real.tv_sec * 1000000LL + (int64_t)real.tv_usec;
+        int64_t vu = BBScaleWallUs(ru, &o);
+        time_t sec = (time_t)(vu / 1000000LL);
+        suseconds_t usec = (suseconds_t)(vu % 1000000LL);
+        if (usec < 0) { usec += 1000000; sec -= 1; }
+        real.tv_sec = sec; real.tv_usec = usec;
+        __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+    }
+    *tv = real;
+    return 0;
+}
+
+static int BBCg(clockid_t clk, struct timespec *ts) {
+    if (!gBBRealCg) BBLoadTimers();
+    if (!gBBRealCg) return -1;
+    if (!ts) return gBBRealCg(clk, ts);
+    struct timespec real; memset(&real, 0, sizeof(real));
+    int r = gBBRealCg(clk, &real);
+    if (r != 0) return r;
+    __atomic_fetch_add(&gBBCntCg, 1, __ATOMIC_RELAXED);
+    BBSpeedSnap o; BBSnapNow(&o);
+    if (o.sp != 1.0) {
+        int c = (int)clk;
+        if (c == 0) { // CLOCK_REALTIME
+            int64_t ru = (int64_t)real.tv_sec * 1000000LL + (int64_t)(real.tv_nsec / 1000);
+            int64_t vu = BBScaleWallUs(ru, &o);
+            time_t sec = (time_t)(vu / 1000000LL);
+            long nsec = (long)((vu % 1000000LL) * 1000LL);
+            if (nsec < 0) { nsec += 1000000000L; sec -= 1; }
+            real.tv_sec = sec; real.tv_nsec = nsec;
+            __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+        } else if (c == 4 || c == 5 || c == 6 || c == 8 || c == 9) { // MONOTONIC / RAW / UPTIME
+            int64_t rn = (int64_t)real.tv_sec * 1000000000LL + (int64_t)real.tv_nsec;
+            int64_t vn = BBScaleMonoNs(rn, &o);
+            time_t sec = (time_t)(vn / 1000000000LL);
+            long nsec = (long)(vn % 1000000000LL);
+            if (nsec < 0) { nsec += 1000000000L; sec -= 1; }
+            real.tv_sec = sec; real.tv_nsec = nsec;
+            __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+        }
+    }
+    *ts = real;
+    return 0;
+}
+
+static uint64_t BBNsecNp(clockid_t clk) {
+    if (!gBBRealNsecNp) BBLoadTimers();
+    if (!gBBRealNsecNp) return 0;
+    uint64_t real = gBBRealNsecNp(clk);
+    __atomic_fetch_add(&gBBCntNsec, 1, __ATOMIC_RELAXED);
+    BBSpeedSnap o; BBSnapNow(&o);
+    if (o.sp == 1.0) return real;
+    int c = (int)clk;
+    if (c == 0) {
+        int64_t ru = (int64_t)(real / 1000ULL);
+        int64_t vu = BBScaleWallUs(ru, &o);
+        __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+        return vu > 0 ? (uint64_t)vu * 1000ULL : 0;
+    }
+    if (c == 4 || c == 5 || c == 6 || c == 8 || c == 9) {
+        int64_t vn = BBScaleMonoNs((int64_t)real, &o);
+        __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+        return vn > 0 ? (uint64_t)vn : 0;
+    }
+    return real;
+}
+
+static uint64_t BBMachTicks(void) {
+    if (!gBBRealMachAbs) BBLoadTimers();
+    if (!gBBRealMachAbs) return 0;
+    uint64_t t = gBBRealMachAbs();
+    __atomic_fetch_add(&gBBCntMach, 1, __ATOMIC_RELAXED);
+    BBSpeedSnap o; BBSnapNow(&o);
+    if (o.sp == 1.0) return t;
+    uint64_t ns = BBTicksToNs(t);
+    int64_t vn = BBScaleMonoNs((int64_t)ns, &o);
+    __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+    return BBNsToTicks(vn > 0 ? (uint64_t)vn : 0);
+}
+
+static uint64_t BBMachCont(void) {
+    if (!gBBRealMachCont) BBLoadTimers();
+    if (!gBBRealMachCont) return 0;
+    uint64_t t = gBBRealMachCont();
+    __atomic_fetch_add(&gBBCntMach, 1, __ATOMIC_RELAXED);
+    BBSpeedSnap o; BBSnapNow(&o);
+    if (o.sp == 1.0) return t;
+    uint64_t ns = BBTicksToNs(t);
+    int64_t vn = BBScaleMonoNs((int64_t)ns, &o);
+    __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+    return BBNsToTicks(vn > 0 ? (uint64_t)vn : 0);
+}
+
+#define BB_TIME_INTERPOSE(replacement, replacee) \
+    __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
+    _bb_time_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
+        (const void *)(unsigned long)&replacement, (const void *)(unsigned long)&replacee };
+
+BB_TIME_INTERPOSE(BBGtod, gettimeofday)
+BB_TIME_INTERPOSE(BBCg, clock_gettime)
+BB_TIME_INTERPOSE(BBNsecNp, clock_gettime_nsec_np)
+BB_TIME_INTERPOSE(BBMachTicks, mach_absolute_time)
+BB_TIME_INTERPOSE(BBMachCont, mach_continuous_time)
+
+static double BBClampSpeed(double s) {
+    if (!(s >= 0.25 && s <= 8.0)) s = (s < 0.25) ? 0.25 : ((s > 8.0) ? 8.0 : 1.0);
+    return round(s * 4.0) / 4.0;
+}
+
+static void BBSetSpeed(double s) {
+    s = BBClampSpeed(s);
+    BBLoadTimers();
+    pthread_mutex_lock(&gBBSetLock);
+    int64_t rw = BBRealWallUs();
+    int64_t rm = BBRealMonoNs();
+    double oldSp = BBSpeedNow();
+    int64_t curW = __atomic_load_n(&gBBWallV, __ATOMIC_RELAXED);
+    int64_t baseWR = __atomic_load_n(&gBBWallR, __ATOMIC_RELAXED);
+    int64_t curM = __atomic_load_n(&gBBMonoV, __ATOMIC_RELAXED);
+    int64_t baseMR = __atomic_load_n(&gBBMonoR, __ATOMIC_RELAXED);
+    int64_t nvw = curW + (int64_t)llround((double)(rw - baseWR) * oldSp);
+    int64_t nvm = curM + (int64_t)llround((double)(rm - baseMR) * oldSp);
+    uint32_t sq = __atomic_load_n(&gBBSpeedSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&gBBSpeedSeq, sq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBBWallR, rw, __ATOMIC_RELAXED);
+    __atomic_store_n(&gBBWallV, nvw, __ATOMIC_RELAXED);
+    __atomic_store_n(&gBBMonoR, rm, __ATOMIC_RELAXED);
+    __atomic_store_n(&gBBMonoV, nvm, __ATOMIC_RELAXED);
+    BBSpeedStoreBits(s);
+    __atomic_store_n(&gBBSpeedSeq, sq + 2, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&gBBSetLock);
+}
+
+static UIWindow *gBBPanelWin = nil;
+@class BBPanelVC;
+static BBPanelVC *gBBPanelVC = nil;
+
+static void BBApplySpeedUI(double s);
+
+@interface BBPanelVC : UIViewController
+@property (nonatomic, strong) UILabel *spdLabel;
+@property (nonatomic, strong) UIButton *btnMinus;
+@property (nonatomic, strong) UIButton *btnPlus;
+@property (nonatomic, strong) UIButton *btnFold;
+@property (nonatomic, assign) BOOL collapsed;
+@property (nonatomic, strong) NSTimer *repeatTimer;
+@end
+
+@implementation BBPanelVC
+
+- (UIButton *)bbMKButton:(NSString *)title w:(CGFloat)w bg:(UIColor *)bg {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(0, 0, w, 32);
+    b.backgroundColor = bg;
+    b.layer.cornerRadius = 7;
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:18];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    return b;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithRed:16.0/255.0 green:22.0/255.0 blue:32.0/255.0 alpha:0.90];
+    self.view.layer.cornerRadius = 12;
+    self.view.layer.masksToBounds = YES;
+    self.view.layer.borderWidth = 1;
+    self.view.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+
+    UIColor *btnBg = [UIColor colorWithRed:0.24 green:0.28 blue:0.36 alpha:1.0];
+    self.btnMinus = [self bbMKButton:@"-" w:38 bg:btnBg];
+    [self.btnMinus addTarget:self action:@selector(onMinusDown) forControlEvents:UIControlEventTouchDown];
+    [self.btnMinus addTarget:self action:@selector(onBtnUp) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
+    [self.view addSubview:self.btnMinus];
+
+    self.spdLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.spdLabel.textAlignment = NSTextAlignmentCenter;
+    self.spdLabel.textColor = [UIColor colorWithRed:120.0/255.0 green:255.0/255.0 blue:160.0/255.0 alpha:1.0];
+    self.spdLabel.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightSemibold];
+    self.spdLabel.userInteractionEnabled = YES;
+    [self.spdLabel addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onResetTap)]];
+    [self.view addSubview:self.spdLabel];
+
+    self.btnPlus = [self bbMKButton:@"+" w:38 bg:btnBg];
+    [self.btnPlus addTarget:self action:@selector(onPlusDown) forControlEvents:UIControlEventTouchDown];
+    [self.btnPlus addTarget:self action:@selector(onBtnUp) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
+    [self.view addSubview:self.btnPlus];
+
+    self.btnFold = [self bbMKButton:@"v" w:36 bg:[UIColor colorWithRed:0.26 green:0.26 blue:0.30 alpha:1.0]];
+    [self.btnFold addTarget:self action:@selector(onFoldTap) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.btnFold];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    [self.view addGestureRecognizer:pan];
+
+    [self relayout];
+}
+
+- (void)refreshLabel {
+    self.spdLabel.text = [NSString stringWithFormat:@"SPD %gx", BBSpeedNow()];
+}
+
+- (void)relayout {
+    CGFloat W = self.collapsed ? 64.0 : 196.0;
+    CGFloat H = 40.0;
+    self.view.frame = CGRectMake(0, 0, W, H);
+    if (gBBPanelWin) {
+        CGRect wf = gBBPanelWin.frame;
+        CGFloat cx = wf.origin.x + wf.size.width / 2.0;
+        wf.origin.x = cx - W / 2.0;
+        wf.size.width = W;
+        wf.size.height = H;
+        gBBPanelWin.frame = wf;
+    }
+    if (self.collapsed) {
+        self.btnMinus.hidden = YES;
+        self.btnPlus.hidden = YES;
+        self.spdLabel.hidden = YES;
+        self.btnFold.hidden = NO;
+        self.btnFold.frame = CGRectMake(6, 4, 52, 32);
+        [self.btnFold setTitle:@"SPD" forState:UIControlStateNormal];
+        self.btnFold.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    } else {
+        self.btnMinus.hidden = NO;
+        self.btnPlus.hidden = NO;
+        self.spdLabel.hidden = NO;
+        self.btnFold.hidden = NO;
+        self.btnMinus.frame = CGRectMake(6, 4, 38, 32);
+        self.spdLabel.frame = CGRectMake(46, 4, 62, 32);
+        self.btnPlus.frame = CGRectMake(110, 4, 38, 32);
+        self.btnFold.frame = CGRectMake(154, 4, 36, 32);
+        [self.btnFold setTitle:@"v" forState:UIControlStateNormal];
+        self.btnFold.titleLabel.font = [UIFont boldSystemFontOfSize:18];
+    }
+    [self refreshLabel];
+}
+
+- (void)bumpStep:(double)d {
+    BBApplySpeedUI(BBSpeedNow() + d);
+}
+
+- (void)startRepeat:(double)d {
+    [self stopRepeat];
+    __weak BBPanelVC *w = self;
+    self.repeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.12 repeats:YES block:^(NSTimer *t) {
+        BBPanelVC *s = w;
+        if (!s) { [t invalidate]; return; }
+        [s bumpStep:d];
+    }];
+}
+- (void)stopRepeat {
+    if (self.repeatTimer) { [self.repeatTimer invalidate]; self.repeatTimer = nil; }
+}
+- (void)onMinusDown {
+    [self bumpStep:-0.25];
+    [self startRepeat:-0.25];
+}
+- (void)onPlusDown {
+    [self bumpStep:0.25];
+    [self startRepeat:0.25];
+}
+- (void)onBtnUp { [self stopRepeat]; }
+- (void)onFoldTap {
+    self.collapsed = !self.collapsed;
+    [self stopRepeat];
+    [self relayout];
+}
+- (void)onResetTap { BBApplySpeedUI(1.0); }
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    UIWindow *w = gBBPanelWin;
+    if (!w) return;
+    UIView *ref = w.superview ? w.superview : w;
+    CGPoint t = [g translationInView:ref];
+    [g setTranslation:CGPointZero inView:ref];
+    CGRect f = w.frame;
+    f.origin.x += t.x;
+    f.origin.y += t.y;
+    CGRect b = w.windowScene ? w.windowScene.coordinateSpace.bounds : [UIScreen mainScreen].bounds;
+    f.origin.x = MAX(0.0, MIN(b.size.width - f.size.width, f.origin.x));
+    f.origin.y = MAX(24.0, MIN(b.size.height - f.size.height, f.origin.y));
+    w.frame = f;
+}
+@end
+
+static void BBRefreshPanelLabel(void) {
+    if (gBBPanelVC) [gBBPanelVC refreshLabel];
+}
+
+static void BBApplySpeedUI(double s) {
+    s = BBClampSpeed(s);
+    BBSetSpeed(s);
+    [[NSUserDefaults standardUserDefaults] setObject:@(s) forKey:@"BBSpeed"];
+    BBRefreshPanelLabel();
+    BBLog(@"[speed] set %.2fx", s);
+}
+
+static UIWindowScene *BBFindScene(void) {
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]] && sc.activationState == UISceneActivationStateForegroundActive)
+            return (UIWindowScene *)sc;
+    }
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]]) return (UIWindowScene *)sc;
+    }
+    return nil;
+}
+
+static void BBEnsurePanel(void) {
+    if (gBBPanelWin) return;
+    UIWindowScene *sc = BBFindScene();
+    if (!sc) return;
+    UIWindow *w = [[UIWindow alloc] initWithWindowScene:sc];
+    w.windowLevel = UIWindowLevelAlert + 100.0;
+    w.backgroundColor = [UIColor clearColor];
+    BBPanelVC *vc = [[BBPanelVC alloc] init];
+    w.rootViewController = vc;
+    CGFloat sw = sc.coordinateSpace.bounds.size.width;
+    w.frame = CGRectMake(sw - 196.0 - 10.0, 64.0, 196.0, 40.0);
+    w.hidden = NO;
+    gBBPanelWin = w;
+    gBBPanelVC = vc;
+}
+
+static void BBShowSpeedPanel(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BBEnsurePanel();
+        if (!gBBPanelWin) return;
+        if (gBBPanelWin.hidden) {
+            gBBPanelWin.hidden = NO;
+            if (gBBPanelVC) [gBBPanelVC refreshLabel];
+            BBLog(@"[panel] show");
+        }
+    });
+}
+static void BBHideSpeedPanel(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gBBPanelWin && !gBBPanelWin.hidden) {
+            gBBPanelWin.hidden = YES;
+            BBLog(@"[panel] hide");
+        }
+    });
+}
+
+static void (*gO_bbAppear)(id, SEL, BOOL) = NULL;
+static void (*gO_bbDisappear)(id, SEL, BOOL) = NULL;
+static BOOL BBIsGameVCName(NSString *cn) {
+    if (!cn) return NO;
+    return [cn containsString:@"BDPNativeGame"] || [cn containsString:@"BDPWKGame"] || [cn containsString:@"BDPGame"];
+}
+static void BBH_VCAppear(id self, SEL _cmd, BOOL anim) {
+    if (gO_bbAppear) gO_bbAppear(self, _cmd, anim);
+    @try {
+        if (BBIsGameVCName(NSStringFromClass([self class]))) BBShowSpeedPanel();
+    } @catch (NSException *e) { }
+}
+static void BBH_VCDisappear(id self, SEL _cmd, BOOL anim) {
+    if (gO_bbDisappear) gO_bbDisappear(self, _cmd, anim);
+    @try {
+        if (BBIsGameVCName(NSStringFromClass([self class]))) BBHideSpeedPanel();
+    } @catch (NSException *e) { }
+}
+
+static void BBInitSpeed(void) {
+    BBLoadTimers();
+    double saved = 1.0;
+    NSNumber *sv = [[NSUserDefaults standardUserDefaults] objectForKey:@"BBSpeed"];
+    if (sv) saved = BBClampSpeed(sv.doubleValue);
+    BBSetSpeed(saved);
+    gBBTimeInited = 1;
+    BBLog(@"[speed] init gtod=%p cg=%p nsec=%p mach=%p cont=%p tb=%u/%u saved=%.2f",
+          gBBRealGtod, gBBRealCg, gBBRealNsecNp, gBBRealMachAbs, gBBRealMachCont,
+          gBBTimebase.numer, gBBTimebase.denom, saved);
 }
 
 // ---------------- 状态汇总（每 10 秒一行） ----------------
@@ -980,8 +1482,15 @@ static void BBTick(int n) {
     @try {
         int ok = 0, pc = 0, br = 0, jh = 0;
         @synchronized (gBBLock) { ok = gBBHookOK; pc = gBBPatchCnt; br = gBBBigReads; jh = gBBJscHits; }
-        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d",
-              (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh);
+        uint64_t c1 = __atomic_load_n(&gBBCntGtod, __ATOMIC_RELAXED);
+        uint64_t c2 = __atomic_load_n(&gBBCntCg, __ATOMIC_RELAXED);
+        uint64_t c3 = __atomic_load_n(&gBBCntNsec, __ATOMIC_RELAXED);
+        uint64_t c4 = __atomic_load_n(&gBBCntMach, __ATOMIC_RELAXED);
+        uint64_t c5 = __atomic_load_n(&gBBCntScaled, __ATOMIC_RELAXED);
+        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu",
+              (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh, BBSpeedNow(),
+              (unsigned long long)c1, (unsigned long long)c2, (unsigned long long)c3,
+              (unsigned long long)c4, (unsigned long long)c5);
     } @catch (NSException *e) { }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
@@ -1002,12 +1511,19 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v31 (in-place ban patch + JSC string/eval speed inject + Cocos3.x panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v32 (in-place ban patch + native clock interpose speed + UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
-        BBJSCInit();
+        BBInitSpeed();
         BBInstallHooksOnce();
+        // v32 兜底：若 4 秒内没触发小游戏页面 viewDidAppear，也把悬浮窗显示出来
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!gBBPanelWin) {
+                BBEnsurePanel();
+                if (gBBPanelWin) BBLog(@"[panel] fallback show");
+            }
+        });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             BBInstallHooksOnce();
             int ok = 0;

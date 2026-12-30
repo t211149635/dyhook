@@ -157,12 +157,14 @@ static void MARRecordEvent(NSString *tag, NSString *detail) {
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         NSMutableArray *ev = [NSMutableArray arrayWithArray:
                               ([ud objectForKey:@"MAREvents"] ?: @[])];
-        [ev addObject:[NSString stringWithFormat:@"%@ | %@", tag, detail]];
+        NSString *det = (detail.length > 500) ? [[detail substringToIndex:500] stringByAppendingString:@"...(trunc)"] : detail;
+        [ev addObject:[NSString stringWithFormat:@"%@ | %@", tag, det]];
         if (ev.count > 40) [ev removeObjectsInRange:NSMakeRange(0, ev.count - 40)];
         [ud setObject:ev forKey:@"MAREvents"];
         [ud synchronize];
     } @catch (__unused NSException *e) { }
-    MARLog(@"[EVENT] %@ | %@", tag, detail);
+    { NSString *det2 = (detail.length > 500) ? [[detail substringToIndex:500] stringByAppendingString:@"...(trunc)"] : detail;
+      MARLog(@"[EVENT] %@ | %@", tag, det2); }
 }
 static void MARAlertOnce(NSString *tag, NSString *detail) {
     MARRecordEvent(tag, detail);   // 先落盘，再弹窗
@@ -490,8 +492,11 @@ static void MARAutoCloseRealAd(void);  // 前向声明（定义在下方）
 static void (*orig_game_didLoad)(id, SEL, id) = NULL;
 static void hook_game_didLoad(id self, SEL _cmd, id videoAd) {
     MARRealAdVideo = videoAd;
+    MARLog(@"[DL] didLoad enter cls=%@ self=%@ orig=%p", NSStringFromClass([videoAd class]), NSStringFromClass([self class]), orig_game_didLoad);
     MARAlertOnce(@"AD OBJ LOADED", MARScanAdMethods(videoAd));
+    MARLog(@"[DL] calling orig_game_didLoad ...");
     if (orig_game_didLoad) orig_game_didLoad(self, _cmd, videoAd);
+    MARLog(@"[DL] orig_game_didLoad returned");
     // 加载成功后延迟触发自动关闭（默认 6s，确保进入可关闭阶段）
     if (MARAutoSkip() && MARModifyEnabled()) {
         double delay = MARAutoSkipDelay();
@@ -500,6 +505,7 @@ static void hook_game_didLoad(id self, SEL _cmd, id videoAd) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @autoreleasepool {
+                MARLog(@"[DL] auto-close timer fired (weak=%p)", w);
                 MARRealAdVideo = w;
                 MARAutoCloseRealAd();
             }
@@ -1049,7 +1055,7 @@ static void MARInstallHooks(void) {
 
 __attribute__((constructor)) static void MARInit(void) {
     @autoreleasepool {
-        MARLog(@"==== MiniAppAdReward v20 (Qishui only + 0.5s close + no popups) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
+        MARLog(@"==== MiniAppAdReward v20.1 (Qishui only + 0.5s close + no popups + DL trace) loaded modify=%d verbose=%d mode=%ld autoSkip=%d delay=%.1f ====",
                MARModifyEnabled(), MARVerbose(), (long)MARRewardMode(),
                MARAutoSkip(), MARAutoSkipDelay());
         MARLog(@"==== dylib alive; log paths: %@", MARLogPaths());
