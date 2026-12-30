@@ -1,4 +1,4 @@
-// BanBypass.m v33 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v34 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -1021,7 +1021,7 @@ static uint64_t (*gBBRealNsecNp)(clockid_t) = NULL;
 static uint64_t (*gBBRealMachAbs)(void) = NULL;
 static uint64_t (*gBBRealMachCont)(void) = NULL;
 static mach_timebase_info_data_t gBBTimebase;
-static uint64_t gBBCntGtod = 0, gBBCntCg = 0, gBBCntNsec = 0, gBBCntMach = 0, gBBCntScaled = 0;
+static uint64_t gBBCntGtod = 0, gBBCntCg = 0, gBBCntNsec = 0, gBBCntMach = 0, gBBCntScaled = 0, gBBCntMain = 0;
 static int gBBTimeInited = 0;
 static int gBBTimeSafe = 1;          // 0 = 真实时间函数解析失败，全部透传
 static int gBBTimeEnabled = 0;       // 只有用户在悬浮窗点 +/- 后才会缩放时间（启动永远 1.0 安全态）
@@ -1044,8 +1044,14 @@ static int BBInMainText(void *retAddr) {
     uintptr_t pc = (uintptr_t)retAddr;
     return lo != 0 && pc >= lo && pc < hi;
 }
+// v34: 去掉调用者白名单。游戏引擎经 CoreFoundation/QuartzCore/primjs 取时间时，
+// 返回地址落在系统库中，v33 的 BBInMainText 过滤把它们全部排除了 → 悬浮窗有但变速无效。
+// 安全仍由三层保障：显式 libSystem 句柄解析真实函数（无递归）；启动固定 1.0x opt-in；
+// 虚拟单调时钟只增不减。BBInMainText 仅保留作诊断计数 main=。
 static inline int BBShouldScale(void *retAddr) {
-    return gBBTimeSafe && gBBTimeEnabled && BBInMainText(retAddr);
+    if (gBBTimeSafe && gBBTimeEnabled && BBInMainText(retAddr))
+        __atomic_fetch_add(&gBBCntMain, 1, __ATOMIC_RELAXED);
+    return gBBTimeSafe && gBBTimeEnabled;
 }
 
 static inline double BBSpeedNow(void) {
@@ -1429,10 +1435,12 @@ static void BBApplySpeedUI(double s);
 - (void)startRepeat:(double)d {
     [self stopRepeat];
     __weak BBPanelVC *w = self;
+    __block int64_t lastRealUs = BBRealWallUs();
     self.repeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.12 repeats:YES block:^(NSTimer *t) {
         BBPanelVC *s = w;
         if (!s) { [t invalidate]; return; }
-        [s bumpStep:d];
+        int64_t now = BBRealWallUs();
+        if (now - lastRealUs >= 110000LL) { lastRealUs = now; [s bumpStep:d]; }
     }];
 }
 - (void)stopRepeat {
@@ -1575,10 +1583,11 @@ static void BBTick(int n) {
         uint64_t c3 = __atomic_load_n(&gBBCntNsec, __ATOMIC_RELAXED);
         uint64_t c4 = __atomic_load_n(&gBBCntMach, __ATOMIC_RELAXED);
         uint64_t c5 = __atomic_load_n(&gBBCntScaled, __ATOMIC_RELAXED);
-        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f en=%d safe=%d gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu",
+        uint64_t c6 = __atomic_load_n(&gBBCntMain, __ATOMIC_RELAXED);
+        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f en=%d safe=%d gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu main=%llu",
               (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh, BBSpeedNow(), gBBTimeEnabled, gBBTimeSafe,
               (unsigned long long)c1, (unsigned long long)c2, (unsigned long long)c3,
-              (unsigned long long)c4, (unsigned long long)c5);
+              (unsigned long long)c4, (unsigned long long)c5, (unsigned long long)c6);
     } @catch (NSException *e) { }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
@@ -1600,7 +1609,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v33 (in-place ban patch + safe opt-in clock speed + UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v34 (in-place ban patch + opt-in global clock speed + UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
