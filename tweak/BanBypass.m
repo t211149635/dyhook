@@ -1,4 +1,4 @@
-// BanBypass.m v32 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v33 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -61,6 +61,8 @@
 #include <sys/time.h>
 #include <time.h>
 #include <mach/mach_time.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <pthread.h>
 #include <math.h>
 
@@ -1021,6 +1023,30 @@ static uint64_t (*gBBRealMachCont)(void) = NULL;
 static mach_timebase_info_data_t gBBTimebase;
 static uint64_t gBBCntGtod = 0, gBBCntCg = 0, gBBCntNsec = 0, gBBCntMach = 0, gBBCntScaled = 0;
 static int gBBTimeInited = 0;
+static int gBBTimeSafe = 1;          // 0 = 真实时间函数解析失败，全部透传
+static int gBBTimeEnabled = 0;       // 只有用户在悬浮窗点 +/- 后才会缩放时间（启动永远 1.0 安全态）
+static int64_t gBBMonoVMax = 0;      // 虚拟单调时间只增不减，避免系统定时器/看门狗异常
+static __thread int gBBInTimeLoad = 0;
+
+// 仅当调用来自主可执行文件的 __TEXT,__text（游戏引擎/primjs 内嵌于此）才缩放时间，
+// libsystem / Foundation / UIKit / 广告 SDK 等系统时间调用全部原样透传。
+static int BBInMainText(void *retAddr) {
+    static uintptr_t lo = 0, hi = 0, done = 0;
+    if (!done) {
+        done = 1;
+        const struct mach_header *mh = _dyld_get_image_header(0);
+        if (mh && mh->magic == MH_MAGIC_64) {
+            unsigned long sz = 0;
+            const uint8_t *sec = getsectiondata((const struct mach_header_64 *)mh, "__TEXT", "__text", &sz);
+            if (sec && sz) { lo = (uintptr_t)sec; hi = lo + (uintptr_t)sz; }
+        }
+    }
+    uintptr_t pc = (uintptr_t)retAddr;
+    return lo != 0 && pc >= lo && pc < hi;
+}
+static inline int BBShouldScale(void *retAddr) {
+    return gBBTimeSafe && gBBTimeEnabled && BBInMainText(retAddr);
+}
 
 static inline double BBSpeedNow(void) {
     uint64_t b = __atomic_load_n(&gBBSpeedBits, __ATOMIC_RELAXED);
@@ -1052,8 +1078,18 @@ static inline int64_t BBScaleWallUs(int64_t realUs, const BBSpeedSnap *o) {
 static inline int64_t BBScaleMonoNs(int64_t realNs, const BBSpeedSnap *o) {
     if (o->sp == 1.0) return realNs;
     double d = (double)(realNs - o->mr) * o->sp;
-    return o->mv + (int64_t)llround(d);
+    int64_t vn = o->mv + (int64_t)llround(d);
+    int64_t last = __atomic_load_n(&gBBMonoVMax, __ATOMIC_RELAXED);
+    if (vn < last) vn = last;
+    else __atomic_store_n(&gBBMonoVMax, vn, __ATOMIC_RELAXED);
+    return vn;
 }
+
+static int BBGtod(struct timeval *tv, void *tz);
+static int BBCg(clockid_t clk, struct timespec *ts);
+static uint64_t BBNsecNp(clockid_t clk);
+static uint64_t BBMachTicks(void);
+static uint64_t BBMachCont(void);
 
 static inline uint64_t BBTicksToNs(uint64_t t) {
     if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) return t;
@@ -1064,13 +1100,31 @@ static inline uint64_t BBNsToTicks(uint64_t ns) {
     return (uint64_t)(((__uint128_t)ns * gBBTimebase.denom) / gBBTimebase.numer);
 }
 
+// 关键修复（v33 启动闪退根因）：__DATA,__interpose 会让 dlsym(RTLD_DEFAULT, ...)
+// 返回我们自己的 replacement，导致 BBGtod -> gBBRealGtod(=BBGtod) 无限递归、栈溢出。
+// 改为从 libSystem.B.dylib 的显式句柄解析，并逐一验证不等于自身；解析不到就禁用缩放，
+// 保证任何情况下都不会递归，App 启动 100% 稳定。
+static void *BBResolveReal(const char *name, const void *selfFn) {
+    static void *hSys = NULL;
+    static int triedSys = 0;
+    if (!triedSys) {
+        triedSys = 1;
+        hSys = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW | RTLD_LOCAL);
+    }
+    void *p = hSys ? dlsym(hSys, name) : NULL;
+    if (p && p != selfFn) return p;
+    p = dlsym(RTLD_NEXT, name);
+    if (p && p != selfFn) return p;
+    gBBTimeSafe = 0;
+    return NULL;
+}
 static void BBLoadTimers(void) {
     if (gBBRealGtod) return;
-    gBBRealGtod = (int (*)(struct timeval *, void *))dlsym(RTLD_DEFAULT, "gettimeofday");
-    gBBRealCg = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_DEFAULT, "clock_gettime");
-    gBBRealNsecNp = (uint64_t (*)(clockid_t))dlsym(RTLD_DEFAULT, "clock_gettime_nsec_np");
-    gBBRealMachAbs = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "mach_absolute_time");
-    gBBRealMachCont = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "mach_continuous_time");
+    gBBRealGtod = (int (*)(struct timeval *, void *))BBResolveReal("gettimeofday", (const void *)&BBGtod);
+    gBBRealCg = (int (*)(clockid_t, struct timespec *))BBResolveReal("clock_gettime", (const void *)&BBCg);
+    gBBRealNsecNp = (uint64_t (*)(clockid_t))BBResolveReal("clock_gettime_nsec_np", (const void *)&BBNsecNp);
+    gBBRealMachAbs = (uint64_t (*)(void))BBResolveReal("mach_absolute_time", (const void *)&BBMachTicks);
+    gBBRealMachCont = (uint64_t (*)(void))BBResolveReal("mach_continuous_time", (const void *)&BBMachCont);
     mach_timebase_info(&gBBTimebase);
     if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) {
         gBBTimebase.numer = 125; gBBTimebase.denom = 3;
@@ -1094,12 +1148,16 @@ static int64_t BBRealMonoNs(void) {
 }
 
 static int BBGtod(struct timeval *tv, void *tz) {
-    if (!gBBRealGtod) BBLoadTimers();
+    if (!gBBRealGtod) {
+        if (gBBInTimeLoad) return -1;
+        gBBInTimeLoad = 1; BBLoadTimers(); gBBInTimeLoad = 0;
+    }
     if (!gBBRealGtod) return -1;
     struct timeval real; memset(&real, 0, sizeof(real));
     int r = gBBRealGtod(tv ? &real : NULL, tz);
     if (!tv || r != 0) return r;
     __atomic_fetch_add(&gBBCntGtod, 1, __ATOMIC_RELAXED);
+    if (!BBShouldScale(__builtin_return_address(0))) { *tv = real; return 0; }
     BBSpeedSnap o; BBSnapNow(&o);
     if (o.sp != 1.0) {
         int64_t ru = (int64_t)real.tv_sec * 1000000LL + (int64_t)real.tv_usec;
@@ -1115,13 +1173,17 @@ static int BBGtod(struct timeval *tv, void *tz) {
 }
 
 static int BBCg(clockid_t clk, struct timespec *ts) {
-    if (!gBBRealCg) BBLoadTimers();
+    if (!gBBRealCg) {
+        if (gBBInTimeLoad) return -1;
+        gBBInTimeLoad = 1; BBLoadTimers(); gBBInTimeLoad = 0;
+    }
     if (!gBBRealCg) return -1;
     if (!ts) return gBBRealCg(clk, ts);
     struct timespec real; memset(&real, 0, sizeof(real));
     int r = gBBRealCg(clk, &real);
     if (r != 0) return r;
     __atomic_fetch_add(&gBBCntCg, 1, __ATOMIC_RELAXED);
+    if (!BBShouldScale(__builtin_return_address(0))) { *ts = real; return 0; }
     BBSpeedSnap o; BBSnapNow(&o);
     if (o.sp != 1.0) {
         int c = (int)clk;
@@ -1148,10 +1210,14 @@ static int BBCg(clockid_t clk, struct timespec *ts) {
 }
 
 static uint64_t BBNsecNp(clockid_t clk) {
-    if (!gBBRealNsecNp) BBLoadTimers();
+    if (!gBBRealNsecNp) {
+        if (gBBInTimeLoad) return 0;
+        gBBInTimeLoad = 1; BBLoadTimers(); gBBInTimeLoad = 0;
+    }
     if (!gBBRealNsecNp) return 0;
     uint64_t real = gBBRealNsecNp(clk);
     __atomic_fetch_add(&gBBCntNsec, 1, __ATOMIC_RELAXED);
+    if (!BBShouldScale(__builtin_return_address(0))) return real;
     BBSpeedSnap o; BBSnapNow(&o);
     if (o.sp == 1.0) return real;
     int c = (int)clk;
@@ -1170,10 +1236,14 @@ static uint64_t BBNsecNp(clockid_t clk) {
 }
 
 static uint64_t BBMachTicks(void) {
-    if (!gBBRealMachAbs) BBLoadTimers();
+    if (!gBBRealMachAbs) {
+        if (gBBInTimeLoad) return 0;
+        gBBInTimeLoad = 1; BBLoadTimers(); gBBInTimeLoad = 0;
+    }
     if (!gBBRealMachAbs) return 0;
     uint64_t t = gBBRealMachAbs();
     __atomic_fetch_add(&gBBCntMach, 1, __ATOMIC_RELAXED);
+    if (!BBShouldScale(__builtin_return_address(0))) return t;
     BBSpeedSnap o; BBSnapNow(&o);
     if (o.sp == 1.0) return t;
     uint64_t ns = BBTicksToNs(t);
@@ -1183,10 +1253,14 @@ static uint64_t BBMachTicks(void) {
 }
 
 static uint64_t BBMachCont(void) {
-    if (!gBBRealMachCont) BBLoadTimers();
+    if (!gBBRealMachCont) {
+        if (gBBInTimeLoad) return 0;
+        gBBInTimeLoad = 1; BBLoadTimers(); gBBInTimeLoad = 0;
+    }
     if (!gBBRealMachCont) return 0;
     uint64_t t = gBBRealMachCont();
     __atomic_fetch_add(&gBBCntMach, 1, __ATOMIC_RELAXED);
+    if (!BBShouldScale(__builtin_return_address(0))) return t;
     BBSpeedSnap o; BBSnapNow(&o);
     if (o.sp == 1.0) return t;
     uint64_t ns = BBTicksToNs(t);
@@ -1237,7 +1311,9 @@ static void BBSetSpeed(double s) {
     __atomic_store_n(&gBBWallV, nvw, __ATOMIC_RELAXED);
     __atomic_store_n(&gBBMonoR, rm, __ATOMIC_RELAXED);
     __atomic_store_n(&gBBMonoV, nvm, __ATOMIC_RELAXED);
+    __atomic_store_n(&gBBMonoVMax, nvm, __ATOMIC_RELAXED);
     BBSpeedStoreBits(s);
+    gBBTimeEnabled = (s != 1.0) ? 1 : 0;
     __atomic_store_n(&gBBSpeedSeq, sq + 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&gBBSetLock);
 }
@@ -1472,14 +1548,19 @@ static void BBH_VCDisappear(id self, SEL _cmd, BOOL anim) {
 }
 
 static void BBInitSpeed(void) {
+    if (gBBInTimeLoad) return;
+    gBBInTimeLoad = 1;
     BBLoadTimers();
+    gBBInTimeLoad = 0;
     double saved = 1.0;
     NSNumber *sv = [[NSUserDefaults standardUserDefaults] objectForKey:@"BBSpeed"];
     if (sv) saved = BBClampSpeed(sv.doubleValue);
-    BBSetSpeed(saved);
+    // v33 安全策略：每次启动固定 1.0x，只有用户手动点 +/- 才启用时间缩放，
+    // 即使某次调速异常，重启 App 即可回到完全透传的安全态，不会陷入闪退循环。
+    BBSetSpeed(1.0);
     gBBTimeInited = 1;
-    BBLog(@"[speed] init gtod=%p cg=%p nsec=%p mach=%p cont=%p tb=%u/%u saved=%.2f",
-          gBBRealGtod, gBBRealCg, gBBRealNsecNp, gBBRealMachAbs, gBBRealMachCont,
+    BBLog(@"[speed] init safe=%d gtod=%p cg=%p nsec=%p mach=%p cont=%p tb=%u/%u saved=%.2f active=1.00",
+          gBBTimeSafe, gBBRealGtod, gBBRealCg, gBBRealNsecNp, gBBRealMachAbs, gBBRealMachCont,
           gBBTimebase.numer, gBBTimebase.denom, saved);
 }
 
@@ -1494,8 +1575,8 @@ static void BBTick(int n) {
         uint64_t c3 = __atomic_load_n(&gBBCntNsec, __ATOMIC_RELAXED);
         uint64_t c4 = __atomic_load_n(&gBBCntMach, __ATOMIC_RELAXED);
         uint64_t c5 = __atomic_load_n(&gBBCntScaled, __ATOMIC_RELAXED);
-        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu",
-              (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh, BBSpeedNow(),
+        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f en=%d safe=%d gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu",
+              (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh, BBSpeedNow(), gBBTimeEnabled, gBBTimeSafe,
               (unsigned long long)c1, (unsigned long long)c2, (unsigned long long)c3,
               (unsigned long long)c4, (unsigned long long)c5);
     } @catch (NSException *e) { }
@@ -1507,6 +1588,7 @@ static void BBTick(int n) {
 
 __attribute__((constructor)) static void BBInit(void) {
     @autoreleasepool {
+        BBLoadTimers();   // v33: 必须在任何 time()/日志之前解析真实时间函数，避免 interpose 自递归
         gBBCtorTime = time(NULL);
         gBBLock = [[NSRecursiveLock alloc] init];
         BBBuildPatterns();
@@ -1518,7 +1600,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v32 (in-place ban patch + native clock interpose speed + UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v33 (in-place ban patch + safe opt-in clock speed + UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
