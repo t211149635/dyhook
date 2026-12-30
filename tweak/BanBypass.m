@@ -1,4 +1,4 @@
-// BanBypass.m v28 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v29 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 精准补丁）+ 变速悬浮窗（平滑虚拟时钟 + Cocos 2.x UI，0.25x~8x）
 //
 // v28 新增：在 v27 已验证的完整明文返回点上，对 game.js 末尾追加约 6.6KB 自包含 JS：
@@ -68,7 +68,7 @@ static const size_t kP2Len = 26;
 static const size_t kP1Off = 2211819;   // iOS 1.17.26 明文偏移（快速路径）
 static const size_t kP2Off = 2315428;
 
-// v28: 追加到 game.js 末尾的变速 + 悬浮窗 JS（由 E:/shouqiao/tmp/emul/bb_speed_panel.js 生成）
+// v29: 追加到 game.js 末尾的变速 + 悬浮窗 JS（由 E:/shouqiao/tmp/emul/bb_speed_panel.js 生成）
 static const char kBBBootstrap[] =
     ";(function(){\n"
     "  var G = (typeof globalThis !== 'undefined') ? globalThis : (typeof window !== 'undefined' ? window : this);\n"
@@ -76,6 +76,8 @@ static const char kBBBootstrap[] =
     "  G.__bbSpeedBoot = 1;\n"
     "\n"
     "  // ---------- 平滑虚拟时钟：只加速 JS 时间流，不做时间跳变 ----------\n"
+    "  // 关键：performance.now 必须与原生值连续（Cocos 引擎在 game.js 之前已取过原生时钟），\n"
+    "  // 否则首帧 dt 会变成大负数导致卡死在加载 100%。\n"
     "  var SP = 1;\n"
     "  try {\n"
     "    var sv = parseFloat(G.localStorage && G.localStorage.getItem('bb_speed'));\n"
@@ -83,25 +85,34 @@ static const char kBBBootstrap[] =
     "  } catch (e) {}\n"
     "  var realDate = Date.now.bind(Date);\n"
     "  var realPerf = (typeof performance !== 'undefined' && performance.now) ? performance.now.bind(performance) : null;\n"
-    "  var rReal = realDate(), vNow = rReal, perfBase = vNow;\n"
+    "\n"
+    "  var rDateLast = realDate(), vDate = rDateLast;\n"
+    "  var rPerf0 = realPerf ? realPerf() : 0;\n"
+    "  var rPerfLast = rPerf0, vPerf = rPerf0;\n"
     "  function tick() {\n"
-    "    var r = realDate(), dt = r - rReal;\n"
+    "    var r = realDate(), dt = r - rDateLast;\n"
     "    if (dt < 0) dt = 0;\n"
     "    if (dt > 500) dt = 500;   // 后台唤醒/卡顿时不产生时间跳变\n"
-    "    rReal = r;\n"
-    "    vNow += dt * SP;\n"
+    "    rDateLast = r;\n"
+    "    vDate += dt * SP;\n"
+    "    if (realPerf) {\n"
+    "      var p = realPerf(), dp = p - rPerfLast;\n"
+    "      if (dp < 0) dp = 0;\n"
+    "      if (dp > 500) dp = 500;\n"
+    "      rPerfLast = p;\n"
+    "      vPerf += dp * SP;\n"
+    "    }\n"
     "  }\n"
-    "  try { Date.now = function(){ tick(); return Math.floor(vNow); }; } catch (e) {}\n"
+    "  try { Date.now = function(){ tick(); return Math.floor(vDate); }; } catch (e) {}\n"
     "  if (realPerf) {\n"
     "    try {\n"
-    "      perfBase = vNow;\n"
-    "      performance.now = function(){ tick(); return vNow - perfBase; };\n"
+    "      performance.now = function(){ tick(); return vPerf; };\n"
     "    } catch (e) {}\n"
     "  }\n"
     "  var raf = G.requestAnimationFrame ? G.requestAnimationFrame.bind(G) : null;\n"
     "  if (raf) {\n"
     "    G.requestAnimationFrame = function(cb) {\n"
-    "      return raf(function() { tick(); return cb(vNow - perfBase); });\n"
+    "      return raf(function() { tick(); return cb(vPerf); });\n"
     "    };\n"
     "  }\n"
     "  function clampSpeed(s) {\n"
@@ -123,7 +134,7 @@ static const char kBBBootstrap[] =
     "  setSpeed(SP);\n"
     "\n"
     "  // ---------- Cocos 2.x 悬浮窗 ----------\n"
-    "  var CC = null, panel = null, lbl = null, collapsed = false, holdTimer = null;\n"
+    "  var CC = null, panel = null, lbl = null, collapsed = false, holdTimer = null, initTimer = null;\n"
     "  function getCC() {\n"
     "    if (G.cc && G.cc.director) return G.cc;\n"
     "    try {\n"
@@ -184,13 +195,13 @@ static const char kBBBootstrap[] =
     "    if (!panel || !panel.isValid) return;\n"
     "    var vs = cc.director.getVisibleSize();\n"
     "    var px = panel.x, py = panel.y;\n"
-    "    panel.setContentSize(W, H);                                        \n"
+    "    var W = collapsed ? 54 : 216, H = 44;\n"
+    "    panel.setContentSize(W, H);\n"
     "    panel.setPosition(Math.max(60, Math.min(vs.width - 60, px)), Math.max(40, Math.min(vs.height - 40, py)));\n"
     "    var kids = panel.children.slice();\n"
     "    panel.removeAllChildren();\n"
     "    for (var i = 0; i < kids.length; i++) kids[i].destroy();\n"
     "    lbl = null;\n"
-    "    var W = collapsed ? 54 : 216, H = 44;\n"
     "    box(cc, panel, W, H, 0, 0, 12, 18, 24, 215);\n"
     "    if (collapsed) {\n"
     "      var openBtn = box(cc, panel, 46, 36, 0, 0, 28, 150, 40, 255);\n"
@@ -250,12 +261,15 @@ static const char kBBBootstrap[] =
     "    }\n"
     "  }\n"
     "  function tryInit() {\n"
-    "    if (panel && panel.isValid) return;\n"
+    "    if (panel && panel.isValid) {\n"
+    "      if (initTimer) { clearInterval(initTimer); initTimer = null; }\n"
+    "      return;\n"
+    "    }\n"
     "    CC = getCC();\n"
     "    if (CC) buildPanel(CC);\n"
     "  }\n"
     "  tryInit();\n"
-    "  if (G.setInterval) G.setInterval(tryInit, 500);\n"
+    "  if (G.setInterval) initTimer = G.setInterval(tryInit, 500);\n"
     "})();\n"
     "";
 
@@ -678,7 +692,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v28 (ban patch + speed panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v29 (ban patch + speed panel, continuous clock) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
