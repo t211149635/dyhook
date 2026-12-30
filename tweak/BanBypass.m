@@ -1195,6 +1195,13 @@ static uint64_t BBMachCont(void) {
     return BBNsToTicks(vn > 0 ? (uint64_t)vn : 0);
 }
 
+// 显式声明（避免不同 SDK 头文件缺声明导致隐式函数错误）
+extern int gettimeofday(struct timeval *, void *);
+extern int clock_gettime(clockid_t, struct timespec *);
+extern uint64_t clock_gettime_nsec_np(clockid_t);
+extern uint64_t mach_absolute_time(void);
+extern uint64_t mach_continuous_time(void);
+
 #define BB_TIME_INTERPOSE(replacement, replacee) \
     __attribute__((used)) static struct { const void *replacement; const void *replacee; } \
     _bb_time_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
