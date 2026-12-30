@@ -1,4 +1,12 @@
-// BanBypass.m v27 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02) 封禁弹窗屏蔽（数据层精准补丁）
+// BanBypass.m v28 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+//   封禁弹窗屏蔽（v27 精准补丁）+ 变速悬浮窗（平滑虚拟时钟 + Cocos 2.x UI，0.25x~8x）
+//
+// v28 新增：在 v27 已验证的完整明文返回点上，对 game.js 末尾追加约 6.6KB 自包含 JS：
+//   1) 平滑虚拟时钟：包装 Date.now / performance.now / requestAnimationFrame，
+//      按真实增量 × 倍率推进累计时间，不做时间跳变；不碰 new Date()/存档/网络/服务端时间；
+//   2) Cocos 2.x 悬浮窗：右上角可拖动面板（SPD -/+ 0.25 步进、长按连调、折叠），
+//      倍率持久化到 localStorage("bb_speed")，下次进游戏自动恢复；
+//   3) 幂等检查 __bbSpeedBoot 标记，重复读取不重复追加；不改变 v27 的 P1/P2 偏移与语义。
 //
 // v26 真机日志结论（2026-12-29，Documents/banbypass.log + bb_captured_game_1/2.js）：
 //   1) iOS 真实 game.js 完整解密后与安卓 1.17.26 版逐字节一致（共 8,943,568 字节）：
@@ -59,6 +67,195 @@ static const size_t kP1Len = 42;
 static const size_t kP2Len = 26;
 static const size_t kP1Off = 2211819;   // iOS 1.17.26 明文偏移（快速路径）
 static const size_t kP2Off = 2315428;
+
+// v28: 追加到 game.js 末尾的变速 + 悬浮窗 JS（由 E:/shouqiao/tmp/emul/bb_speed_panel.js 生成）
+static const char kBBBootstrap[] =
+    ";(function(){\n"
+    "  var G = (typeof globalThis !== 'undefined') ? globalThis : (typeof window !== 'undefined' ? window : this);\n"
+    "  if (G.__bbSpeedBoot) return;\n"
+    "  G.__bbSpeedBoot = 1;\n"
+    "\n"
+    "  // ---------- 平滑虚拟时钟：只加速 JS 时间流，不做时间跳变 ----------\n"
+    "  var SP = 1;\n"
+    "  try {\n"
+    "    var sv = parseFloat(G.localStorage && G.localStorage.getItem('bb_speed'));\n"
+    "    if (sv >= 0.25 && sv <= 8) SP = sv;\n"
+    "  } catch (e) {}\n"
+    "  var realDate = Date.now.bind(Date);\n"
+    "  var realPerf = (typeof performance !== 'undefined' && performance.now) ? performance.now.bind(performance) : null;\n"
+    "  var rReal = realDate(), vNow = rReal, perfBase = vNow;\n"
+    "  function tick() {\n"
+    "    var r = realDate(), dt = r - rReal;\n"
+    "    if (dt < 0) dt = 0;\n"
+    "    if (dt > 500) dt = 500;   // 后台唤醒/卡顿时不产生时间跳变\n"
+    "    rReal = r;\n"
+    "    vNow += dt * SP;\n"
+    "  }\n"
+    "  try { Date.now = function(){ tick(); return Math.floor(vNow); }; } catch (e) {}\n"
+    "  if (realPerf) {\n"
+    "    try {\n"
+    "      perfBase = vNow;\n"
+    "      performance.now = function(){ tick(); return vNow - perfBase; };\n"
+    "    } catch (e) {}\n"
+    "  }\n"
+    "  var raf = G.requestAnimationFrame ? G.requestAnimationFrame.bind(G) : null;\n"
+    "  if (raf) {\n"
+    "    G.requestAnimationFrame = function(cb) {\n"
+    "      return raf(function() { tick(); return cb(vNow - perfBase); });\n"
+    "    };\n"
+    "  }\n"
+    "  function clampSpeed(s) {\n"
+    "    s = Number(s);\n"
+    "    if (!isFinite(s)) s = 1;\n"
+    "    return Math.round(Math.max(0.25, Math.min(8, s)) * 4) / 4;\n"
+    "  }\n"
+    "  function setSpeed(s) {\n"
+    "    SP = clampSpeed(s);\n"
+    "    G.__bbSpeed = SP;\n"
+    "    try { G.localStorage && G.localStorage.setItem('bb_speed', String(SP)); } catch (e) {}\n"
+    "    if (lbl && CC) {\n"
+    "      try { lbl.getComponent(CC.Label).string = 'SPD ' + (SP === Math.floor(SP) ? SP.toFixed(0) : SP.toFixed(2).replace(/0$/, '')) + 'x'; } catch (e) {}\n"
+    "    }\n"
+    "    return SP;\n"
+    "  }\n"
+    "  G.__bbSetSpeed = setSpeed;\n"
+    "  G.__bbGetSpeed = function(){ return SP; };\n"
+    "  setSpeed(SP);\n"
+    "\n"
+    "  // ---------- Cocos 2.x 悬浮窗 ----------\n"
+    "  var CC = null, panel = null, lbl = null, collapsed = false, holdTimer = null;\n"
+    "  function getCC() {\n"
+    "    if (G.cc && G.cc.director) return G.cc;\n"
+    "    try {\n"
+    "      if (G.System && G.System.get) {\n"
+    "        var m = G.System.get('cc');\n"
+    "        if (m && m.director) return m;\n"
+    "      }\n"
+    "    } catch (e) {}\n"
+    "    return null;\n"
+    "  }\n"
+    "  function box(cc, parent, w, h, x, y, r, g, b, a) {\n"
+    "    var n = new cc.Node();\n"
+    "    n.setAnchorPoint(cc.v2(0.5, 0.5));\n"
+    "    n.setPosition(x, y);\n"
+    "    n.setContentSize(w, h);\n"
+    "    var gr = n.addComponent(cc.Graphics);\n"
+    "    gr.rect(-w / 2, -h / 2, w, h);\n"
+    "    gr.fillColor = new cc.Color(r, g, b, a == null ? 255 : a);\n"
+    "    gr.fill();\n"
+    "    parent.addChild(n);\n"
+    "    return n;\n"
+    "  }\n"
+    "  function text(cc, parent, s, size, x, y, color) {\n"
+    "    var n = new cc.Node();\n"
+    "    n.setAnchorPoint(cc.v2(0.5, 0.5));\n"
+    "    n.setPosition(x, y);\n"
+    "    var l = n.addComponent(cc.Label);\n"
+    "    l.string = s;\n"
+    "    l.fontSize = size;\n"
+    "    l.lineHeight = size + 2;\n"
+    "    l.color = color || new cc.Color(255, 255, 255, 255);\n"
+    "    parent.addChild(n);\n"
+    "    return n;\n"
+    "  }\n"
+    "  function stopEv(e) {\n"
+    "    try { e.stopPropagation(); } catch (err) {}\n"
+    "  }\n"
+    "  function bindBtn(cc, node, onTap, onHold) {\n"
+    "    node.on(cc.Node.EventType.TOUCH_START, function(e) {\n"
+    "      stopEv(e);\n"
+    "      onTap();\n"
+    "      if (onHold) {\n"
+    "        clearInterval(holdTimer);\n"
+    "        holdTimer = setInterval(onHold, 130);\n"
+    "      }\n"
+    "    }, node);\n"
+    "    var end = function(e) {\n"
+    "      stopEv(e);\n"
+    "      clearInterval(holdTimer);\n"
+    "      holdTimer = null;\n"
+    "    };\n"
+    "    node.on(cc.Node.EventType.TOUCH_END, end, node);\n"
+    "    node.on(cc.Node.EventType.TOUCH_CANCEL, end, node);\n"
+    "  }\n"
+    "  function layout(cc) {\n"
+    "    if (!panel || !panel.isValid) return;\n"
+    "    var vs = cc.director.getVisibleSize();\n"
+    "    var px = panel.x, py = panel.y;\n"
+    "    if (px < 0 || py < 0) { px = vs.width - 112; py = vs.height - 46; }\n"
+    "    panel.setPosition(Math.max(60, Math.min(vs.width - 60, px)), Math.max(40, Math.min(vs.height - 40, py)));\n"
+    "    var kids = panel.children.slice();\n"
+    "    panel.removeAllChildren();\n"
+    "    for (var i = 0; i < kids.length; i++) kids[i].destroy();\n"
+    "    lbl = null;\n"
+    "    var W = collapsed ? 54 : 216, H = 44;\n"
+    "    box(cc, panel, W, H, 0, 0, 12, 18, 24, 215);\n"
+    "    if (collapsed) {\n"
+    "      var openBtn = box(cc, panel, 46, 36, 0, 0, 28, 150, 40, 255);\n"
+    "      text(cc, openBtn, 'SPD', 15, 0, 0, new cc.Color(255, 255, 255, 255));\n"
+    "      bindBtn(cc, openBtn, function(){ collapsed = false; layout(cc); });\n"
+    "    } else {\n"
+    "      var minus = box(cc, panel, 38, 34, -84, 0, 44, 52, 62, 255);\n"
+    "      text(cc, minus, '-', 24, 0, 0);\n"
+    "      bindBtn(cc, minus, function(){ setSpeed(SP - 0.25); }, function(){ setSpeed(SP - 0.25); });\n"
+    "\n"
+    "      lbl = text(cc, panel, 'SPD ' + (SP === Math.floor(SP) ? SP.toFixed(0) : SP.toFixed(2).replace(/0$/, '')) + 'x',\n"
+    "                 18, -18, 0, new cc.Color(120, 255, 160, 255));\n"
+    "\n"
+    "      var plus = box(cc, panel, 38, 34, 48, 0, 44, 52, 62, 255);\n"
+    "      text(cc, plus, '+', 24, 0, 0);\n"
+    "      bindBtn(cc, plus, function(){ setSpeed(SP + 0.25); }, function(){ setSpeed(SP + 0.25); });\n"
+    "\n"
+    "      var fold = box(cc, panel, 38, 34, 88, 0, 60, 60, 70, 255);\n"
+    "      text(cc, fold, 'v', 20, 0, 0);\n"
+    "      bindBtn(cc, fold, function(){ collapsed = true; layout(cc); });\n"
+    "\n"
+    "      // 拖动区（透明，触摸冒泡到 panel 实现拖动）\n"
+    "      box(cc, panel, 92, 34, -18, 0, 0, 0, 0, 0);\n"
+    "    }\n"
+    "  }\n"
+    "  function buildPanel(cc) {\n"
+    "    if (panel && panel.isValid) return;\n"
+    "    var scene = cc.director.getRunningScene();\n"
+    "    if (!scene) return;\n"
+    "    try {\n"
+    "      panel = new cc.Node('BB_SpeedPanel');\n"
+    "      panel.setAnchorPoint(cc.v2(0.5, 0.5));\n"
+    "      scene.addChild(panel, 999999);\n"
+    "      var vs = cc.director.getVisibleSize();\n"
+    "      panel.setPosition(vs.width - 120, vs.height - 46);\n"
+    "      var dragging = false, lastX = 0, lastY = 0;\n"
+    "      panel.on(cc.Node.EventType.TOUCH_START, function(e) {\n"
+    "        stopEv(e);\n"
+    "        dragging = true;\n"
+    "        lastX = e.getStartLocation().x;\n"
+    "        lastY = e.getStartLocation().y;\n"
+    "      }, panel);\n"
+    "      panel.on(cc.Node.EventType.TOUCH_MOVE, function(e) {\n"
+    "        if (!dragging) return;\n"
+    "        stopEv(e);\n"
+    "        var loc = e.getLocation();\n"
+    "        panel.x += loc.x - lastX;\n"
+    "        panel.y += loc.y - lastY;\n"
+    "        lastX = loc.x; lastY = loc.y;\n"
+    "      }, panel);\n"
+    "      panel.on(cc.Node.EventType.TOUCH_END, function(e){ stopEv(e); dragging = false; }, panel);\n"
+    "      panel.on(cc.Node.EventType.TOUCH_CANCEL, function(e){ stopEv(e); dragging = false; }, panel);\n"
+    "      layout(cc);\n"
+    "    } catch (e) {\n"
+    "      try { if (panel) panel.destroy(); } catch (x) {}\n"
+    "      panel = null;\n"
+    "    }\n"
+    "  }\n"
+    "  function tryInit() {\n"
+    "    if (panel && panel.isValid) return;\n"
+    "    CC = getCC();\n"
+    "    if (CC) buildPanel(CC);\n"
+    "  }\n"
+    "  tryInit();\n"
+    "  if (G.setInterval) G.setInterval(tryInit, 500);\n"
+    "})();\n"
+    "";
 
 static const NSUInteger kGateMin = 4000000;
 static const NSUInteger kGateMax = 20000000;
@@ -214,41 +411,57 @@ static int BBPatchMem(uint8_t *p, NSUInteger n) {
     return 2;
 }
 
-// NSData 路径：原地改（可变）或返回改好的副本（不可变）
+// v28: 幂等判断——P1/P2 已补丁态且末尾已追加 bootstrap 时直接返回原对象（零拷贝）
+static BOOL BBIsPatchedWithBoot(const uint8_t *raw, NSUInteger n) {
+    if (!raw) return NO;
+    if (BBMemmem(raw, n, "__bbSpeedBoot", 13) == NULL) return NO;
+    if (!(n > kP1Off + kP1Len && memcmp(raw + kP1Off, gP1N, kP1Len) == 0)) return NO;
+    if (!(n > kP2Off + kP2Len && memcmp(raw + kP2Off, gP2N, kP2Len) == 0)) return NO;
+    return YES;
+}
+
+static BOOL BBIsTargetJS(const uint8_t *raw, NSUInteger n) {
+    if (!raw || n < kGateMin || n > kGateMax) return NO;
+    return BBMemmem(raw, n, kP1, kP1Len) != NULL ||
+           BBMemmem(raw, n, gP1N, kP1Len) != NULL ||
+           BBMemmem(raw, n, kP2, kP2Len) != NULL ||
+           BBMemmem(raw, n, gP2N, kP2Len) != NULL;
+}
+
+// NSData 路径：粗筛后拷贝一份可变副本，打 P1/P2 + 追加 bootstrap，返回新对象
 static id BBTryPatchData(NSString *tag, id r) {
     @try {
         if (![r isKindOfClass:[NSData class]]) return r;
         NSData *d = (NSData *)r;
         NSUInteger n = d.length;
         if (n < kGateMin || n > kGateMax) return r;
+        const uint8_t *raw = (const uint8_t *)d.bytes;
+        if (!BBIsTargetJS(raw, n)) return r;
+        if (BBIsPatchedWithBoot(raw, n)) return r;
 
-        if ([d isKindOfClass:[NSMutableData class]]) {
-            uint8_t *p = (uint8_t *)[(NSMutableData *)d mutableBytes];
-            if (!p) return r;
-            int res = BBPatchMem(p, n);
-            if (res == 1) {
-                gBBPatchCnt++;
-                BBLog(@"[patch] %@ NSMutableData 原地改写成功 len=%lu (总次数=%d)", tag, (unsigned long)n, gBBPatchCnt);
-            }
-            return r;
-        }
-        // 不可变 NSData：拷一份改完返回新对象
         NSMutableData *m = [d mutableCopy];
         if (!m) return r;
         uint8_t *p = (uint8_t *)[m mutableBytes];
         if (!p) return r;
         int res = BBPatchMem(p, n);
-        if (res == 1) {
-            gBBPatchCnt++;
-            BBLog(@"[patch] %@ %@ → NSMutableData 副本改写成功 len=%lu (总次数=%d)",
-                  tag, NSStringFromClass([d class]), (unsigned long)n, gBBPatchCnt);
-            return m;
+        const char *boot = kBBBootstrap;
+        size_t blen = strlen(boot);
+        BOOL bootAdded = NO;
+        if (blen > 0 && BBMemmem(p, n, "__bbSpeedBoot", 13) == NULL) {
+            [m appendBytes:boot length:blen];
+            bootAdded = YES;
         }
-        return r;
+        if (res == 1 || bootAdded) {
+            gBBPatchCnt++;
+            BBLog(@"[patch] %@ %@ → patched+speed boot=%d len=%lu→%lu (总次数=%d)",
+                  tag, NSStringFromClass([d class]), (int)bootAdded,
+                  (unsigned long)n, (unsigned long)[m length], gBBPatchCnt);
+        }
+        return m;
     } @catch (NSException *e) { return r; }
 }
 
-// NSString 路径（兜底）：长度 ≥5M 字符才处理；命中则返回打好补丁的新字符串
+// NSString 路径（兜底）：长度 ≥5M 字符才处理；命中则返回打好补丁+追加 bootstrap 的新字符串
 static id BBTryPatchString(NSString *tag, id r) {
     @try {
         if (![r isKindOfClass:[NSString class]]) return r;
@@ -258,23 +471,28 @@ static id BBTryPatchString(NSString *tag, id r) {
         if (!u) return r;
         NSUInteger n = strlen(u);
         if (n < kGateMin || n > kGateMax) return r;
-        // 粗筛：原串或补丁态任一存在才拷贝改写（其它大字符串直接放过）
-        if (BBMemmem(u, n, kP2, kP2Len) == NULL &&
-            BBMemmem(u, n, kP1, kP1Len) == NULL &&
-            BBMemmem(u, n, gP1N, kP1Len) == NULL) {
-            return r;
-        }
-        char *buf = (char *)malloc(n);
+        if (!BBIsTargetJS((const uint8_t *)u, n)) return r;
+        if (BBIsPatchedWithBoot((const uint8_t *)u, n)) return r;
+
+        size_t blen = strlen(kBBBootstrap);
+        char *buf = (char *)malloc(n + blen + 1);
         if (!buf) return r;
         memcpy(buf, u, n);
         int res = BBPatchMem((uint8_t *)buf, n);
+        BOOL bootAdded = NO;
+        if (blen > 0 && BBMemmem((const uint8_t *)buf, n, "__bbSpeedBoot", 13) == NULL) {
+            memcpy(buf + n, kBBBootstrap, blen);
+            bootAdded = YES;
+        }
+        buf[n + (bootAdded ? blen : 0)] = 0;
         id out = r;
-        if (res == 1) {
-            NSString *ns = [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
+        if (res == 1 || bootAdded) {
+            NSString *ns = [[NSString alloc] initWithBytes:buf length:n + (bootAdded ? blen : 0) encoding:NSUTF8StringEncoding];
             if (ns) {
                 gBBPatchCnt++;
                 out = ns;
-                BBLog(@"[patch] %@ NSString 副本改写成功 len=%lu (总次数=%d)", tag, (unsigned long)n, gBBPatchCnt);
+                BBLog(@"[patch] %@ NSString 副本 patched+speed boot=%d len=%lu→%lu (总次数=%d)",
+                      tag, (int)bootAdded, (unsigned long)n, (unsigned long)ns.length, gBBPatchCnt);
             }
         }
         free(buf);
@@ -458,7 +676,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v27 (targeted patch) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v28 (ban patch + speed panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
