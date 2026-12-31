@@ -1,4 +1,4 @@
-// BanBypass.m v44 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v45 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -566,6 +566,11 @@ static const void *BBMemmem(const void *hay, size_t hlen, const void *nee, size_
 // 2 位且 <50 如 30->60、20->40、40->80），单次线性扫描，绝不二次翻倍，不改变 game.js 总长度。
 // 这条路径不走任何时钟，直接作用于游戏配置，与 P1/P2 同样是已证实 100% 命中的 dec 原地改写。
 static int BBBoostSpeeds(uint8_t *buf, NSUInteger n) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:@"BBBoostOn"] && ![ud boolForKey:@"BBBoostOn"]) {
+        BBLog(@"[boost] disabled by user (BBSpeedMode=1x)");
+        return 0;
+    }
     int hits = 0;
     for (NSUInteger i = 0; i + 7 < n; i++) {
         if (memcmp(buf + i, "speed:", 6) != 0) continue;
@@ -1546,7 +1551,9 @@ static void BBApplySpeedUI(double s);
 }
 
 - (void)refreshLabel {
-    self.spdLabel.text = [NSString stringWithFormat:@"SPD %gx", BBSpeedNow()];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    BOOL on = !([ud objectForKey:@"BBBoostOn"] && [ud boolForKey:@"BBBoostOn"]);
+    self.spdLabel.text = [NSString stringWithFormat:@"%@ %gx", on ? @"2X" : @"1X", BBSpeedNow()];
 }
 
 - (void)relayout {
@@ -1616,7 +1623,24 @@ static void BBApplySpeedUI(double s);
     w.frame = CGRectMake(x, y, w.frame.size.width, w.frame.size.height);
     BBLog(@"[panel] move to %.0f,%.0f", x, y);
 }
-- (void)onResetTap { BBApplySpeedUI(1.0); }
+- (void)onResetTap {
+    BBApplySpeedUI(1.0);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    BOOL on = !([ud objectForKey:@"BBBoostOn"] && [ud boolForKey:@"BBBoostOn"]);
+    [ud setBool:on forKey:@"BBBoostOn"];
+    [ud synchronize];
+    [self refreshLabel];
+    BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"2x" : @"1x");
+    @try {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"游戏加速"
+            message:on ? @"已切换为 2x 加速
+退出游戏重进生效" : @"已恢复原速
+退出游戏重进生效"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+    } @catch (NSException *e) { }
+}
 - (void)onPan:(UIPanGestureRecognizer *)g {
     UIWindow *w = gBBPanelWin;
     if (!w) return;
@@ -1971,7 +1995,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v44 (2x equal-length game speed boost + game.js JS clock injection + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v45 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
