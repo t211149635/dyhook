@@ -1,4 +1,4 @@
-// BanBypass.m v37 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v39 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -1028,7 +1028,7 @@ static double (*gBBRealCFAbs)(void) = NULL;
 static mach_timebase_info_data_t gBBTimebase;
 static uint64_t gBBCntGtod = 0, gBBCntCg = 0, gBBCntNsec = 0, gBBCntMach = 0, gBBCntScaled = 0, gBBCntMain = 0, gBBCntGot = 0;
 static int gBBTimeInited = 0;
-static int gBBTimeSafe = 1;          // 0 = 真实时间函数解析失败，全部透传
+static int gBBTimeSafe = 0;          // v38: GOT 重绑抓到真实时间函数指针后才置 1
 static int gBBTimeEnabled = 0;       // 只有用户在悬浮窗点 +/- 后才会缩放时间（启动永远 1.0 安全态）
 static int64_t gBBMonoVMax = 0;      // 虚拟单调时间只增不减，避免系统定时器/看门狗异常
 static __thread int gBBInTimeLoad = 0;
@@ -1112,84 +1112,41 @@ static inline uint64_t BBNsToTicks(uint64_t ns) {
     return (uint64_t)(((__uint128_t)ns * gBBTimebase.denom) / gBBTimebase.numer);
 }
 
-// v37 确定性修复（依据 banbypass(2).log）：
-//   v36 的 GOT 重绑 12 槽全部成功（slots=12 fail=0，gtod 计数 18 万次），但 safe=0、
-//   gBBReal* 全为 NULL —— iOS 沙盒下 dlopen("/usr/lib/libSystem.B.dylib") 与
-//   dlsym(RTLD_NEXT,...) 在 __interpose 生效时均失败，导致 BBGtod 直接 return -1，
-//   倍率再高也无法缩放。
-//   这里彻底去掉对 dlsym/dlopen 的依赖：真实墙钟走 BSD 系统调用 SYS_gettimeofday，
-//   真实单调钟走 arm64 寄存器 CNTVCT_EL0，全部自包含、零递归、不可能解析失败。
-#ifndef SYS_gettimeofday
-#define SYS_gettimeofday 116
-#endif
-
-static inline uint64_t BBRealCntvct(void) {
-    uint64_t v = 0;
-    __asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(v));
-    return v;
-}
-static inline int64_t BBRealWallUsSys(void) {
-    struct timeval tv; memset(&tv, 0, sizeof(tv));
-    if (syscall(SYS_gettimeofday, &tv, NULL) != 0) return 0;
-    return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
-}
-static inline uint64_t BBRealMonoNsSys(void) {
-    uint64_t t = BBRealCntvct();
-    if (gBBTimebase.numer && gBBTimebase.denom)
-        return (uint64_t)(((__uint128_t)t * gBBTimebase.numer) / gBBTimebase.denom);
-    return t;
-}
-static int BBRealGtodSys(struct timeval *tv, void *tz) {
-    (void)tz;
-    if (!tv) return 0;
-    int64_t us = BBRealWallUsSys();
-    if (us == 0) return -1;
-    tv->tv_sec = (time_t)(us / 1000000LL);
-    tv->tv_usec = (suseconds_t)(us % 1000000LL);
-    return 0;
-}
-static int BBRealCgSys(clockid_t clk, struct timespec *ts) {
-    if (!ts) return 0;
-    if ((int)clk == 0) { // CLOCK_REALTIME
-        int64_t us = BBRealWallUsSys();
-        ts->tv_sec = (time_t)(us / 1000000LL);
-        ts->tv_nsec = (long)((us % 1000000LL) * 1000LL);
-    } else {
-        uint64_t ns = BBRealMonoNsSys();
-        ts->tv_sec = (time_t)(ns / 1000000000ULL);
-        ts->tv_nsec = (long)(ns % 1000000000ULL);
-    }
-    return 0;
-}
-static uint64_t BBRealNsecSys(clockid_t clk) {
-    if ((int)clk == 0) return (uint64_t)BBRealWallUsSys() * 1000ULL;
-    return BBRealMonoNsSys();
-}
-static double BBRealCFAbsSys(void) {
-    // kCFAbsoluteTimeIntervalSince1970 = 978307200.0
-    return (double)BBRealWallUsSys() / 1000000.0 - 978307200.0;
-}
+// v39 确定性修复（依据 banbypass_crash.log + banbypass(2).log）：
+//   crash log: sig=5 (SIGTRAP) 在 dyld 加载 image / CFNetwork 线程中，栈内为
+//   MiniAppAdReward.dylib 的时间替换函数 —— iOS 禁止 App 直接执行 syscall() 指令，
+//   v37 用 syscall(SYS_gettimeofday) 自造时钟触发 SIGTRAP 启动闪退。
+//   v36 已证明主二进制 12 个 GOT 槽全部命中（slots=12 fail=0）且游戏 10s 内调用
+//   gettimeofday 约 18 万次；dyld __interpose 完全没有必要，只会把系统库/CFNetwork
+//   的时间调用也接管进来。
+//   v39 最终方案：
+//     1) 彻底移除 __DATA,__interpose 时间函数接管（dyld/CFNetwork/系统库不再经过我们）；
+//     2) 无 interpose 时，dyld 绑定主二进制 GOT 槽里就是 libsystem/CoreFoundation 的真实函数；
+//        BBRebindImage 在改写槽之前先读出原指针保存为 gBBReal*，再写入替换函数；
+//     3) 零 dlopen / dlsym / syscall / CNTVCT_EL0，零递归、零特权指令、零崩溃路径；
+//     4) 任一真实指针缺失时与 v36 一致安全降级，绝不闪退。
 
 static void BBLoadTimers(void) {
-    if (gBBRealGtod) return;
+    if (gBBTimebase.numer && gBBTimebase.denom) return;
     mach_timebase_info(&gBBTimebase);
     if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) {
         gBBTimebase.numer = 125; gBBTimebase.denom = 3;
     }
-    gBBRealGtod    = &BBRealGtodSys;
-    gBBRealCg      = &BBRealCgSys;
-    gBBRealNsecNp  = &BBRealNsecSys;
-    gBBRealMachAbs = &BBRealCntvct;
-    gBBRealMachCont= &BBRealCntvct;
-    gBBRealCFAbs   = &BBRealCFAbsSys;
-    gBBTimeSafe = 1;
 }
 
 static int64_t BBRealWallUs(void) {
-    return BBRealWallUsSys();
+    if (!gBBRealGtod) return 0;
+    struct timeval real; memset(&real, 0, sizeof(real));
+    if (gBBRealGtod(&real, NULL) != 0) return 0;
+    return (int64_t)real.tv_sec * 1000000LL + (int64_t)real.tv_usec;
 }
 static int64_t BBRealMonoNs(void) {
-    return (int64_t)BBRealMonoNsSys();
+    if (gBBRealMachAbs) {
+        uint64_t t = gBBRealMachAbs();
+        return (int64_t)(((__uint128_t)t * gBBTimebase.numer) / gBBTimebase.denom);
+    }
+    if (gBBRealNsecNp) return (int64_t)gBBRealNsecNp(6 /* CLOCK_MONOTONIC */);
+    return BBRealWallUs() * 1000LL; // 兜底：墙钟近似，保证虚拟单调时钟不冻结
 }
 
 static int BBGtod(struct timeval *tv, void *tz) {
@@ -1339,11 +1296,7 @@ extern uint64_t mach_continuous_time(void);
     _bb_time_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
         (const void *)(unsigned long)&replacement, (const void *)(unsigned long)&replacee };
 
-BB_TIME_INTERPOSE(BBGtod, gettimeofday)
-BB_TIME_INTERPOSE(BBCg, clock_gettime)
-BB_TIME_INTERPOSE(BBNsecNp, clock_gettime_nsec_np)
-BB_TIME_INTERPOSE(BBMachTicks, mach_absolute_time)
-BB_TIME_INTERPOSE(BBMachCont, mach_continuous_time)
+// v39: 移除时间函数 __interpose —— 只靠 chained-fixups GOT 重绑，避免 dyld/CFNetwork 系统时间调用经过本 dylib（v37 SIGTRAP 根因）
 
 static double BBClampSpeed(double s) {
     if (!(s >= 0.25 && s <= 8.0)) s = (s < 0.25) ? 0.25 : ((s > 8.0) ? 8.0 : 1.0);
@@ -1774,8 +1727,22 @@ static void BBRebindImage(uint32_t imgIdx) {
                 if (isBind && ord < icnt) {
                     for (int k = 0; k < gBBGOTTargetCount; k++) {
                         if (gBBGOTTargets[k].ordinal == ord) {
-                            if (BBWriteSlot((void *)(segBase + (uintptr_t)pg * psz + cur),
-                                            gBBGOTTargets[k].fn)) bound++;
+                            void *slot = (void *)(segBase + (uintptr_t)pg * psz + cur);
+                            void *orig = __atomic_load_n((void **)slot, __ATOMIC_ACQUIRE);
+                            // 若 dyld 绑定的原指针不是我们自己的替换函数，即为 libsystem/CoreFoundation 真实实现
+                            if (orig && orig != gBBGOTTargets[k].fn && orig != (void *)&BBGtod &&
+                                orig != (void *)&BBCg && orig != (void *)&BBNsecNp &&
+                                orig != (void *)&BBMachTicks && orig != (void *)&BBMachCont &&
+                                orig != (void *)&BBCFAbs) {
+                                if (k == 0) gBBRealGtod = (int (*)(struct timeval *, void *))orig;
+                                else if (k == 1) gBBRealCg = (int (*)(clockid_t, struct timespec *))orig;
+                                else if (k == 2) gBBRealNsecNp = (uint64_t (*)(clockid_t))orig;
+                                else if (k == 3) gBBRealMachAbs = (uint64_t (*)(void))orig;
+                                else if (k == 4) gBBRealMachCont = (uint64_t (*)(void))orig;
+                                else if (k == 5) gBBRealCFAbs = (double (*)(void))orig;
+                                gBBTimeSafe = 1;
+                            }
+                            if (BBWriteSlot(slot, gBBGOTTargets[k].fn)) bound++;
                             else mprotFail++;
                             break;
                         }
@@ -1800,7 +1767,9 @@ static void BBInstallGOTRebind(void) {
     BBLoadTimers();
     uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) BBRebindImage(i);
-    BBLog(@"[got] done total=%llu", (unsigned long long)__atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED));
+    BBLog(@"[got] done total=%llu safe=%d real gtod=%p cg=%p nsec=%p mach=%p cont=%p cfabs=%p",
+          (unsigned long long)__atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED),
+          gBBTimeSafe, gBBRealGtod, gBBRealCg, gBBRealNsecNp, gBBRealMachAbs, gBBRealMachCont, gBBRealCFAbs);
     // 延迟补扫：捕获进入游戏后动态加载的 framework / 小游戏引擎 dylib
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
@@ -1850,12 +1819,12 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v37 (syscall/CNTVCT real clock + GOT speed + non-hideable panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v39 (GOT-only real clock capture, no interpose/syscall, non-hideable panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
-        BBInitSpeed();
         BBInstallGOTRebind();
+        BBInitSpeed();
         BBInstallHooksOnce();
         // v32 兜底：若 4 秒内没触发小游戏页面 viewDidAppear，也把悬浮窗显示出来
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
