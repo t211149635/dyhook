@@ -1,4 +1,4 @@
-// BanBypass.m v34 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v35 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -63,6 +63,8 @@
 #include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach-o/fixup-chains.h>
+#include <sys/mman.h>
 #include <pthread.h>
 #include <math.h>
 
@@ -1020,8 +1022,9 @@ static int (*gBBRealCg)(clockid_t, struct timespec *) = NULL;
 static uint64_t (*gBBRealNsecNp)(clockid_t) = NULL;
 static uint64_t (*gBBRealMachAbs)(void) = NULL;
 static uint64_t (*gBBRealMachCont)(void) = NULL;
+static double (*gBBRealCFAbs)(void) = NULL;
 static mach_timebase_info_data_t gBBTimebase;
-static uint64_t gBBCntGtod = 0, gBBCntCg = 0, gBBCntNsec = 0, gBBCntMach = 0, gBBCntScaled = 0, gBBCntMain = 0;
+static uint64_t gBBCntGtod = 0, gBBCntCg = 0, gBBCntNsec = 0, gBBCntMach = 0, gBBCntScaled = 0, gBBCntMain = 0, gBBCntGot = 0;
 static int gBBTimeInited = 0;
 static int gBBTimeSafe = 1;          // 0 = 真实时间函数解析失败，全部透传
 static int gBBTimeEnabled = 0;       // 只有用户在悬浮窗点 +/- 后才会缩放时间（启动永远 1.0 安全态）
@@ -1096,6 +1099,7 @@ static int BBCg(clockid_t clk, struct timespec *ts);
 static uint64_t BBNsecNp(clockid_t clk);
 static uint64_t BBMachTicks(void);
 static uint64_t BBMachCont(void);
+static double BBCFAbs(void);
 
 static inline uint64_t BBTicksToNs(uint64_t t) {
     if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) return t;
@@ -1131,6 +1135,11 @@ static void BBLoadTimers(void) {
     gBBRealNsecNp = (uint64_t (*)(clockid_t))BBResolveReal("clock_gettime_nsec_np", (const void *)&BBNsecNp);
     gBBRealMachAbs = (uint64_t (*)(void))BBResolveReal("mach_absolute_time", (const void *)&BBMachTicks);
     gBBRealMachCont = (uint64_t (*)(void))BBResolveReal("mach_continuous_time", (const void *)&BBMachCont);
+    {
+        void *hCF = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW | RTLD_LOCAL);
+        void *p = hCF ? dlsym(hCF, "CFAbsoluteTimeGetCurrent") : NULL;
+        if (p && p != (const void *)&BBCFAbs) gBBRealCFAbs = (double (*)(void))p;
+    }
     mach_timebase_info(&gBBTimebase);
     if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) {
         gBBTimebase.numer = 125; gBBTimebase.denom = 3;
@@ -1275,6 +1284,19 @@ static uint64_t BBMachCont(void) {
     return BBNsToTicks(vn > 0 ? (uint64_t)vn : 0);
 }
 
+static double BBCFAbs(void) {
+    if (!gBBRealCFAbs) BBLoadTimers();
+    if (!gBBRealCFAbs) return 0.0;
+    double real = gBBRealCFAbs();
+    __atomic_fetch_add(&gBBCntGtod, 1, __ATOMIC_RELAXED);
+    if (!BBShouldScale(__builtin_return_address(0))) return real;
+    BBSpeedSnap o; BBSnapNow(&o);
+    if (o.sp == 1.0) return real;
+    int64_t vu = BBScaleWallUs((int64_t)llround(real * 1000000.0), &o);
+    __atomic_fetch_add(&gBBCntScaled, 1, __ATOMIC_RELAXED);
+    return (double)vu / 1000000.0;
+}
+
 // 显式声明（避免不同 SDK 头文件缺声明导致隐式函数错误）
 extern int gettimeofday(struct timeval *, void *);
 extern int clock_gettime(clockid_t, struct timespec *);
@@ -1394,7 +1416,7 @@ static void BBApplySpeedUI(double s);
 }
 
 - (void)relayout {
-    CGFloat W = self.collapsed ? 64.0 : 196.0;
+    CGFloat W = self.collapsed ? 88.0 : 196.0;
     CGFloat H = 40.0;
     self.view.frame = CGRectMake(0, 0, W, H);
     if (gBBPanelWin) {
@@ -1410,8 +1432,9 @@ static void BBApplySpeedUI(double s);
         self.btnPlus.hidden = YES;
         self.spdLabel.hidden = YES;
         self.btnFold.hidden = NO;
-        self.btnFold.frame = CGRectMake(6, 4, 52, 32);
-        [self.btnFold setTitle:@"SPD" forState:UIControlStateNormal];
+        self.btnFold.frame = CGRectMake(6, 4, 76, 32);
+        [self.btnFold setTitle:@"▶ SPD" forState:UIControlStateNormal];
+        self.btnFold.backgroundColor = [UIColor colorWithRed:0.14 green:0.45 blue:0.32 alpha:1.0];
         self.btnFold.titleLabel.font = [UIFont boldSystemFontOfSize:14];
     } else {
         self.btnMinus.hidden = NO;
@@ -1423,6 +1446,7 @@ static void BBApplySpeedUI(double s);
         self.btnPlus.frame = CGRectMake(110, 4, 38, 32);
         self.btnFold.frame = CGRectMake(154, 4, 36, 32);
         [self.btnFold setTitle:@"v" forState:UIControlStateNormal];
+        self.btnFold.backgroundColor = [UIColor colorWithRed:0.26 green:0.26 blue:0.30 alpha:1.0];
         self.btnFold.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     }
     [self refreshLabel];
@@ -1550,9 +1574,7 @@ static void BBH_VCAppear(id self, SEL _cmd, BOOL anim) {
 }
 static void BBH_VCDisappear(id self, SEL _cmd, BOOL anim) {
     if (gO_bbDisappear) gO_bbDisappear(self, _cmd, anim);
-    @try {
-        if (BBIsGameVCName(NSStringFromClass([self class]))) BBHideSpeedPanel();
-    } @catch (NSException *e) { }
+    // v35: 广告/奖励页切换时不再隐藏悬浮窗（此前点广告后悬浮窗消失即由此触发）
 }
 
 static void BBInitSpeed(void) {
@@ -1572,6 +1594,159 @@ static void BBInitSpeed(void) {
           gBBTimebase.numer, gBBTimebase.denom, saved);
 }
 
+
+// ================= v35: dyld chained-fixups GOT 重绑 =================
+// 宿主主二进制使用 LC_DYLD_CHAINED_FIXUPS（iOS 15+ chained fixups），dyld __DATA,__interpose
+// 对其导入指针不一定生效（v33/v34 变速无效的根因）。这里读取磁盘上的 chained-fixups 元数据，
+// 算出主二进制（及其加载的 framework）里导入时间函数的准确指针槽地址，运行时直接重绑到我们的
+// 替换函数。注意： dyld 绑定后内存里的 chain 字已被真实地址覆盖，必须读磁盘原元数据来遍历 chain。
+typedef struct {
+    const char *name;
+    void *fn;
+    uint32_t ordinal;
+} BBGOTTarget;
+
+static BBGOTTarget gBBGOTTargets[] = {
+    {"_gettimeofday",           (void *)&BBGtod,      0xFFFFFFFFu},
+    {"_clock_gettime",          (void *)&BBCg,        0xFFFFFFFFu},
+    {"_clock_gettime_nsec_np",  (void *)&BBNsecNp,    0xFFFFFFFFu},
+    {"_mach_absolute_time",     (void *)&BBMachTicks, 0xFFFFFFFFu},
+    {"_mach_continuous_time",   (void *)&BBMachCont,  0xFFFFFFFFu},
+    {"_CFAbsoluteTimeGetCurrent",(void *)&BBCFAbs,    0xFFFFFFFFu},
+};
+static const int gBBGOTTargetCount = (int)(sizeof(gBBGOTTargets) / sizeof(gBBGOTTargets[0]));
+
+static void BBWriteSlot(void *slotAddr, void *newVal) {
+    uintptr_t pg = (uintptr_t)slotAddr & ~(uintptr_t)(16384 - 1);
+    if (mprotect((void *)pg, 16384, PROT_READ | PROT_WRITE) == 0) {
+        __atomic_store_n((void **)slotAddr, newVal, __ATOMIC_RELEASE);
+        // 不恢复只读：保持可写，避免后续dyld再绑定时冲突；页仍属该image私有页
+    }
+}
+
+static void BBRebindImage(uint32_t imgIdx) {
+    const struct mach_header *mh = _dyld_get_image_header(imgIdx);
+    const char *path = _dyld_get_image_name(imgIdx);
+    if (!mh || !path || mh->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    const struct load_command *lc = (const struct load_command *)(mh64 + 1);
+    struct linkedit_data_command cfcmd;
+    memset(&cfcmd, 0, sizeof(cfcmd));
+    int found = 0;
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        if (lc->cmd == LC_DYLD_CHAINED_FIXUPS) {
+            cfcmd = *(const struct linkedit_data_command *)lc;
+            found = 1;
+            break;
+        }
+        lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+    }
+    if (!found || cfcmd.datasize == 0 || cfcmd.datasize > 32 * 1024 * 1024) return;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    uint8_t *buf = (uint8_t *)malloc(cfcmd.datasize);
+    if (!buf) { close(fd); return; }
+    ssize_t got = pread(fd, buf, cfcmd.datasize, cfcmd.dataoff);
+    close(fd);
+    if (got != (ssize_t)cfcmd.datasize) { free(buf); return; }
+
+    struct dyld_chained_fixups_header *fh = (struct dyld_chained_fixups_header *)buf;
+    if (fh->fixups_version != 0) { free(buf); return; }
+    const char *starts = (const char *)buf + fh->starts_offset;
+    const char *imports = (const char *)buf + fh->imports_offset;
+    const char *symbols = (const char *)buf + fh->symbols_offset;
+    uint32_t icnt = fh->imports_count;
+    int impStride = (fh->imports_format == DYLD_CHAINED_IMPORT_ADDEND64) ? 16 :
+                    ((fh->imports_format == DYLD_CHAINED_IMPORT_ADDEND) ? 8 : 4);
+    int matched = 0;
+    for (uint32_t i = 0; i < icnt; i++) {
+        uint32_t nameOff = 0;
+        if (impStride == 16) {
+            uint64_t w = *(const uint64_t *)(imports + (size_t)i * 16);
+            nameOff = (uint32_t)(w >> 32);
+        } else {
+            uint32_t w = *(const uint32_t *)(imports + (size_t)i * impStride);
+            nameOff = w >> 9;   // lib_ordinal:8, weak_import:1, name_offset:23
+        }
+        if (nameOff >= cfcmd.datasize - fh->symbols_offset) continue;
+        const char *nm = symbols + nameOff;
+        for (int k = 0; k < gBBGOTTargetCount; k++) {
+            if (strcmp(nm, gBBGOTTargets[k].name) == 0) {
+                gBBGOTTargets[k].ordinal = i;
+                matched++;
+                break;
+            }
+        }
+    }
+    if (matched == 0) { free(buf); return; }
+
+    const struct dyld_chained_starts_in_image *si = (const struct dyld_chained_starts_in_image *)starts;
+    uint32_t segCount = si->seg_count;
+    uintptr_t imgBase = (uintptr_t)mh;
+    int bound = 0;
+    for (uint32_t s = 0; s < segCount; s++) {
+        uint32_t so = si->seg_info_offset[s];
+        if (so == 0) continue;
+        const struct dyld_chained_starts_in_segment *seg =
+            (const struct dyld_chained_starts_in_segment *)(starts + so);
+        uint16_t fmt = seg->pointer_format;
+        uint16_t stride = 4;
+        if (fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND || fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 ||
+            fmt == 13 /* DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE */) stride = 8;
+        else if (fmt != DYLD_CHAINED_PTR_64 && fmt != DYLD_CHAINED_PTR_64_OFFSET) continue;
+        uintptr_t segBase = imgBase + (uintptr_t)seg->segment_offset;
+        uint32_t psz = seg->page_size;
+        for (uint32_t pg = 0; pg < seg->page_count; pg++) {
+            uint16_t startOff = seg->page_start[pg];
+            if (startOff == DYLD_CHAINED_PTR_START_NONE || (startOff & DYLD_CHAINED_PTR_START_MULTI)) continue;
+            uint32_t cur = startOff;
+            uintptr_t pageBase = segBase + (uintptr_t)pg * psz;
+            for (int guard = 0; guard < 4096; guard++) {
+                uintptr_t slot = pageBase + cur;
+                uint64_t raw = *(volatile uint64_t *)slot;
+                uint64_t next = 0;
+                uint32_t ord = 0xFFFFFFFFu;
+                int isBind = 0;
+                if (fmt == DYLD_CHAINED_PTR_64 || fmt == DYLD_CHAINED_PTR_64_OFFSET) {
+                    isBind = (int)((raw >> 63) & 1ULL);
+                    next = (raw >> 51) & 0xFFFULL;
+                    if (isBind) ord = (uint32_t)(raw & 0xFFFFFFULL);
+                } else {
+                    isBind = (int)((raw >> 62) & 1ULL);
+                    next = (raw >> 51) & 0x7FFULL;
+                    if (isBind) ord = (uint32_t)(raw & ((fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24) ? 0xFFFFFFULL : 0xFFFFULL));
+                }
+                if (isBind && ord < icnt) {
+                    for (int k = 0; k < gBBGOTTargetCount; k++) {
+                        if (gBBGOTTargets[k].ordinal == ord) {
+                            BBWriteSlot((void *)slot, gBBGOTTargets[k].fn);
+                            bound++;
+                            break;
+                        }
+                    }
+                }
+                if (next == 0) break;
+                cur += (uint32_t)(next * stride);
+                if (cur >= psz) break;
+            }
+        }
+    }
+    free(buf);
+    if (bound > 0) {
+        __atomic_fetch_add(&gBBCntGot, (uint64_t)bound, __ATOMIC_RELAXED);
+        BBLog(@"[got] rebind %s slots=%d", path, bound);
+    }
+}
+
+static void BBInstallGOTRebind(void) {
+    BBLoadTimers();
+    uint32_t n = _dyld_image_count();
+    if (n > 40) n = 40;
+    for (uint32_t i = 0; i < n; i++) BBRebindImage(i);
+    BBLog(@"[got] done total=%llu", (unsigned long long)__atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED));
+}
+
 // ---------------- 状态汇总（每 10 秒一行） ----------------
 static void BBTick(int n) {
     if (n <= 0) return;
@@ -1584,10 +1759,13 @@ static void BBTick(int n) {
         uint64_t c4 = __atomic_load_n(&gBBCntMach, __ATOMIC_RELAXED);
         uint64_t c5 = __atomic_load_n(&gBBCntScaled, __ATOMIC_RELAXED);
         uint64_t c6 = __atomic_load_n(&gBBCntMain, __ATOMIC_RELAXED);
-        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f en=%d safe=%d gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu main=%llu",
+        uint64_t c7 = __atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED);
+        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f en=%d safe=%d got=%llu gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu main=%llu",
               (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh, BBSpeedNow(), gBBTimeEnabled, gBBTimeSafe,
-              (unsigned long long)c1, (unsigned long long)c2, (unsigned long long)c3,
+              (unsigned long long)c7, (unsigned long long)c1, (unsigned long long)c2, (unsigned long long)c3,
               (unsigned long long)c4, (unsigned long long)c5, (unsigned long long)c6);
+        // 兜底：若悬浮窗被系统/广告页意外隐藏，自动恢复显示
+        if (gBBPanelWin && gBBPanelWin.hidden) BBShowSpeedPanel();
     } @catch (NSException *e) { }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
@@ -1609,11 +1787,12 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v34 (in-place ban patch + opt-in global clock speed + UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v35 (in-place ban patch + chained-fixups GOT clock speed + persistent UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
         BBInitSpeed();
+        BBInstallGOTRebind();
         BBInstallHooksOnce();
         // v32 兜底：若 4 秒内没触发小游戏页面 viewDidAppear，也把悬浮窗显示出来
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
