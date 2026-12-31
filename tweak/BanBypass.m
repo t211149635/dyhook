@@ -1,4 +1,4 @@
-// BanBypass.m v39 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v40 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -59,6 +59,7 @@
 #import <execinfo.h>
 #import <dlfcn.h>
 #include <sys/time.h>
+#include <dlfcn.h>
 #include <time.h>
 #include <mach/mach_time.h>
 #include <mach/mach.h>
@@ -1123,7 +1124,7 @@ static inline uint64_t BBNsToTicks(uint64_t ns) {
 //     1) 彻底移除 __DATA,__interpose 时间函数接管（dyld/CFNetwork/系统库不再经过我们）；
 //     2) 无 interpose 时，dyld 绑定主二进制 GOT 槽里就是 libsystem/CoreFoundation 的真实函数；
 //        BBRebindImage 在改写槽之前先读出原指针保存为 gBBReal*，再写入替换函数；
-//     3) 零 dlopen / dlsym / syscall / CNTVCT_EL0，零递归、零特权指令、零崩溃路径；
+//     3) 真实函数由 dlsym(libSystem.B.dylib) 显式解析 + dladdr 防自指，零 interpose / syscall / CNTVCT_EL0；
 //     4) 任一真实指针缺失时与 v36 一致安全降级，绝不闪退。
 
 static void BBLoadTimers(void) {
@@ -1132,6 +1133,40 @@ static void BBLoadTimers(void) {
     if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) {
         gBBTimebase.numer = 125; gBBTimebase.denom = 3;
     }
+}
+
+// v40 根因修复：
+//   v36~v39 日志恒为 safe=0 gtod=0x0 ... scaled=0，且 gtod=128571 次全部走 BBGtod
+//   但立刻 return -1：dyld chained-fixups 的 bind 槽在 dylib constructor 时刻尚未填入
+//   真实地址（读到 0），于是抓不到 gBBRealGtod，GOT 重绑后所有 gettimeofday 调用
+//   都失败返回 -1，缩放逻辑从未执行 —— 这就是 8 个版本变速始终无效的真正原因。
+//   v39 已彻底移除 __DATA,__interpose，因此 dlsym 不再可能解析回本 dylib。
+//   这里直接用 libSystem.B.dylib 的显式句柄解析真实实现，并用 dladdr 校验归属，
+//   确保零递归、零 syscall、零 CNTVCT_EL0（v37 SIGTRAP 根因）。
+static void *BBResolveReal(const char *name) {
+    static void *h = NULL;
+    if (!h) {
+        h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW | RTLD_LOCAL);
+        if (!h) h = dlopen(NULL, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!h) return NULL;
+    void *sym = dlsym(h, name);
+    if (!sym) return NULL;
+    Dl_info di; memset(&di, 0, sizeof(di));
+    if (dladdr(sym, &di) && di.dli_fname && strstr(di.dli_fname, "MiniAppAdReward")) return NULL;
+    return sym;
+}
+static void BBLoadRealTimers(void) {
+    if (!gBBRealGtod)  gBBRealGtod  = (int (*)(struct timeval *, void *))BBResolveReal("gettimeofday");
+    if (!gBBRealCg)    gBBRealCg    = (int (*)(clockid_t, struct timespec *))BBResolveReal("clock_gettime");
+    if (!gBBRealNsecNp) gBBRealNsecNp = (uint64_t (*)(clockid_t))BBResolveReal("clock_gettime_nsec_np");
+    if (!gBBRealMachAbs) gBBRealMachAbs = (uint64_t (*)(void))BBResolveReal("mach_absolute_time");
+    if (!gBBRealMachCont) gBBRealMachCont = (uint64_t (*)(void))BBResolveReal("mach_continuous_time");
+    if (!gBBRealCFAbs) gBBRealCFAbs = (double (*)(void))BBResolveReal("CFAbsoluteTimeGetCurrent");
+    if (gBBRealGtod) gBBTimeSafe = 1;
+    BBLog(@"[real] dlsym safe=%d gtod=%p cg=%p nsec=%p mach=%p cont=%p cfabs=%p",
+          gBBTimeSafe, gBBRealGtod, gBBRealCg, gBBRealNsecNp,
+          gBBRealMachAbs, gBBRealMachCont, gBBRealCFAbs);
 }
 
 static int64_t BBRealWallUs(void) {
@@ -1773,9 +1808,10 @@ static void BBInstallGOTRebind(void) {
     // 延迟补扫：捕获进入游戏后动态加载的 framework / 小游戏引擎 dylib
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        BBLoadRealTimers();
         uint32_t n2 = _dyld_image_count();
         for (uint32_t i = 0; i < n2; i++) BBRebindImage(i);
-        BBLog(@"[got] late total=%llu", (unsigned long long)__atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED));
+        BBLog(@"[got] late total=%llu safe=%d", (unsigned long long)__atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED), gBBTimeSafe);
     });
 }
 
@@ -1807,7 +1843,7 @@ static void BBTick(int n) {
 
 __attribute__((constructor)) static void BBInit(void) {
     @autoreleasepool {
-        BBLoadTimers();   // v33: 必须在任何 time()/日志之前解析真实时间函数，避免 interpose 自递归
+        BBLoadTimers();
         gBBCtorTime = time(NULL);
         gBBLock = [[NSRecursiveLock alloc] init];
         BBBuildPatterns();
@@ -1819,10 +1855,11 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v39 (GOT-only real clock capture, no interpose/syscall, non-hideable panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v40 (dlsym real clock + GOT rebind, no interpose/syscall, non-hideable panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
+        BBLoadRealTimers();   // v40: GOT 重绑前先取得 libSystem 真实时间函数指针
         BBInstallGOTRebind();
         BBInitSpeed();
         BBInstallHooksOnce();
