@@ -1,4 +1,4 @@
-// BanBypass.m v40 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v41 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -861,6 +861,34 @@ static BOOL BBHookOne(const char *clsName, const char *selName, IMP hook, void *
     return YES;
 }
 
+// ================= v41: 游戏 JS 层虚拟时钟（只加速游戏，不加速汽水音乐本体） =================
+// v40 真机验证：GOT 重绑后缩放的是主二进制（汽水音乐本体）的 gettimeofday，
+// 游戏引擎的时间并不经过主二进制 GOT 槽，所以本体变速而游戏不变速。
+// 宿主小游戏实际跑在 BDPQJContext（QuickJS/primjs），其 -evaluateScript: 入口
+// 已被本 dylib hook。v41 直接在该入口对游戏大脚本前置拼接一段 JS 虚拟时钟，
+// 接管游戏 JS 世界的 Date.now / performance.now / requestAnimationFrame，
+// 原生悬浮窗通过 gBBGameQJCtx 调用 __bbSetSpeed 实时改倍率。
+static NSString * const gBBJSSpeedBoot = @";(function(){var G=(typeof globalThis!=='undefined')?globalThis:(typeof window!=='undefined'?window:this);if(G.__bbSpeedBoot)return;G.__bbSpeedBoot=1;var SP=1;try{var v=parseFloat(G.localStorage&&G.localStorage.getItem('bb_speed'));if(v>=0.25&&v<=8)SP=v;}catch(e){}var rDate=Date.now.bind(Date);var rPerf=(typeof performance!=='undefined'&&performance.now)?performance.now.bind(performance):null;var rDLast=rDate(),vDate=rDLast;var rP0=rPerf?rPerf():0,rPLast=rP0,vPerf=rP0;var lastPoll=rDLast;function poll(){var r=rDate();if(r-lastPoll>=250){lastPoll=r;try{var v=parseFloat(G.localStorage&&G.localStorage.getItem('bb_speed'));if(v>=0.25&&v<=8&&v!==SP){SP=v;G.__bbSpeed=SP;}}catch(e){}}}function tick(){poll();var r=rDate(),dt=r-rDLast;if(dt<0)dt=0;if(dt>500)dt=500;rDLast=r;vDate+=dt*SP;if(rPerf){var p=rPerf(),dp=p-rPLast;if(dp<0)dp=0;if(dp>500)dp=500;rPLast=p;vPerf+=dp*SP;}}try{Date.now=function(){tick();return Math.floor(vDate);};}catch(e){}if(rPerf){try{performance.now=function(){tick();return vPerf;};}catch(e){}}var raf=G.requestAnimationFrame?G.requestAnimationFrame.bind(G):null;if(raf){G.requestAnimationFrame=function(cb){return raf(function(){tick();return cb(vPerf);});};}G.__bbSetSpeed=function(s){s=Number(s);if(!isFinite(s))s=1;s=Math.round(Math.max(0.25,Math.min(8,s))*4)/4;SP=s;G.__bbSpeed=s;try{G.localStorage&&G.localStorage.setItem('bb_speed',String(s));}catch(e){}return s;};G.__bbGetSpeed=function(){return SP;};G.__bbSpeed=SP;})();";
+static __weak id gBBGameQJCtx = nil;
+static int gBBJSBootHits = 0;
+
+static id BBPrependSpeedBoot(id script) {
+    NSString *s = nil;
+    BOOL isData = NO;
+    if ([script isKindOfClass:[NSString class]]) s = (NSString *)script;
+    else if ([script isKindOfClass:[NSData class]]) {
+        s = [[NSString alloc] initWithData:(NSData *)script encoding:NSUTF8StringEncoding];
+        isData = YES;
+    }
+    if (!s || s.length < kGateMin || s.length > kGateMax) return script;
+    if ([s containsString:@"__bbSpeedBoot"]) return script;
+    NSString *out = [gBBJSSpeedBoot stringByAppendingString:s];
+    __atomic_fetch_add(&gBBJSBootHits, 1, __ATOMIC_RELAXED);
+    BBLog(@"[qj] speed boot injected scriptLen=%lu bootLen=%lu", (unsigned long)s.length, (unsigned long)gBBJSSpeedBoot.length);
+    if (isData) return [out dataUsingEncoding:NSUTF8StringEncoding];
+    return out;
+}
+
 // 1) BDPPkgFileDecrypter -decryptFileWithName:data:  （返回完整明文 8.9MB）
 static id (*gO_dec)(id, SEL, id, id) = NULL;
 static id BBH_dec(id self, SEL _cmd, id name, id data) {
@@ -919,14 +947,34 @@ static id BBH_jcEval1(id self, SEL _cmd, id script) {
 static id (*gO_qjEval)(id, SEL, id, id) = NULL;
 static id BBH_qjEval(id self, SEL _cmd, id script, id url) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"qj.eval", script); } @catch (NSException *e) { s2 = script; }
+    @try {
+        s2 = BBPrependSpeedBoot(s2);
+        if (s2 != script) gBBGameQJCtx = self;
+        s2 = BBTryPatchArg(@"qj.eval", s2);
+    } @catch (NSException *e) { s2 = script; }
     return gO_qjEval ? gO_qjEval(self, _cmd, s2, url) : nil;
 }
 static id (*gO_qjEval1)(id, SEL, id) = NULL;
 static id BBH_qjEval1(id self, SEL _cmd, id script) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"qj.eval1", script); } @catch (NSException *e) { s2 = script; }
+    @try {
+        s2 = BBPrependSpeedBoot(s2);
+        if (s2 != script) gBBGameQJCtx = self;
+        s2 = BBTryPatchArg(@"qj.eval1", s2);
+    } @catch (NSException *e) { s2 = script; }
     return gO_qjEval1 ? gO_qjEval1(self, _cmd, s2) : nil;
+}
+
+static void BBPushJSSpeed(double s) {
+    id ctx = gBBGameQJCtx;
+    if (!ctx) return;
+    NSString *cmd = [NSString stringWithFormat:@"(function(){if(globalThis.__bbSetSpeed)globalThis.__bbSetSpeed(%.4f);})();", s];
+    @try {
+        // 直接调原实现，避免再经过 BBH_qjEval1；短脚本不会触发 bootstrap 注入
+        if (gO_qjEval1) (void)gO_qjEval1(ctx, @selector(evaluateScript:), cmd);
+        else if (gO_qjEval) (void)gO_qjEval(ctx, @selector(evaluateScript:withSourceURL:), cmd, nil);
+        BBLog(@"[speed] js push %.2fx ctx=%p", s, ctx);
+    } @catch (NSException *e) { }
 }
 
 // BDPWKGamePage / BDPWebViewPage / BDPAnnieViewPage evaluateScript:completion:
@@ -1055,9 +1103,9 @@ static int BBInMainText(void *retAddr) {
 // 安全仍由三层保障：显式 libSystem 句柄解析真实函数（无递归）；启动固定 1.0x opt-in；
 // 虚拟单调时钟只增不减。BBInMainText 仅保留作诊断计数 main=。
 static inline int BBShouldScale(void *retAddr) {
-    if (gBBTimeSafe && gBBTimeEnabled && BBInMainText(retAddr))
-        __atomic_fetch_add(&gBBCntMain, 1, __ATOMIC_RELAXED);
-    return gBBTimeSafe && gBBTimeEnabled;
+    // v41: 关闭原生时钟缩放 —— v40 证实它只加速汽水音乐本体，不影响游戏 QuickJS。
+    // 保留 dlsym 真实指针修复，确保所有 gettimeofday 正常返回真实时间而非 -1。
+    return 0;
 }
 
 static inline double BBSpeedNow(void) {
@@ -1338,6 +1386,7 @@ static double BBClampSpeed(double s) {
     return round(s * 4.0) / 4.0;
 }
 
+static void BBPushJSSpeed(double s);
 static void BBSetSpeed(double s) {
     s = BBClampSpeed(s);
     BBLoadTimers();
@@ -1362,6 +1411,7 @@ static void BBSetSpeed(double s) {
     gBBTimeEnabled = (s != 1.0) ? 1 : 0;
     __atomic_store_n(&gBBSpeedSeq, sq + 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&gBBSetLock);
+    BBPushJSSpeed(s);
 }
 
 static UIWindow *gBBPanelWin = nil;
@@ -1820,7 +1870,7 @@ static void BBTick(int n) {
     if (n <= 0) return;
     @try {
         int ok = 0, pc = 0, br = 0, jh = 0;
-        @synchronized (gBBLock) { ok = gBBHookOK; pc = gBBPatchCnt; br = gBBBigReads; jh = gBBJscHits; }
+        @synchronized (gBBLock) { ok = gBBHookOK; pc = gBBPatchCnt; br = gBBBigReads; jh = __atomic_load_n(&gBBJSBootHits, __ATOMIC_RELAXED); }
         uint64_t c1 = __atomic_load_n(&gBBCntGtod, __ATOMIC_RELAXED);
         uint64_t c2 = __atomic_load_n(&gBBCntCg, __ATOMIC_RELAXED);
         uint64_t c3 = __atomic_load_n(&gBBCntNsec, __ATOMIC_RELAXED);
@@ -1828,7 +1878,7 @@ static void BBTick(int n) {
         uint64_t c5 = __atomic_load_n(&gBBCntScaled, __ATOMIC_RELAXED);
         uint64_t c6 = __atomic_load_n(&gBBCntMain, __ATOMIC_RELAXED);
         uint64_t c7 = __atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED);
-        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jscHits=%d | spd=%.2f en=%d safe=%d got=%llu gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu main=%llu",
+        BBLog(@"[stat] up=%ld hooks=%d patches=%d bigReads=%d jsBoot=%d | spd=%.2f en=%d safe=%d got=%llu gtod=%llu cg=%llu nsec=%llu mach=%llu scaled=%llu main=%llu",
               (long)(time(NULL) - gBBCtorTime), ok, pc, br, jh, BBSpeedNow(), gBBTimeEnabled, gBBTimeSafe,
               (unsigned long long)c7, (unsigned long long)c1, (unsigned long long)c2, (unsigned long long)c3,
               (unsigned long long)c4, (unsigned long long)c5, (unsigned long long)c6);
@@ -1855,7 +1905,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v40 (dlsym real clock + GOT rebind, no interpose/syscall, non-hideable panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v41 (QuickJS game-context JS virtual clock + native panel, no host clock scaling) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
