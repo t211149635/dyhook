@@ -1,4 +1,4 @@
-// BanBypass.m v43 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v44 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -561,6 +561,34 @@ static const void *BBMemmem(const void *hay, size_t hlen, const void *nee, size_
     return NULL;
 }
 
+// v44 确定性加速：等长原地扫描 game.js 中所有 "speed:<数字>"，把数值乘 2 且保持字节长度不变。
+// 只处理乘 2 后位数不变的数字（3 位如 125->250、150->300、100->200、200->400；
+// 2 位且 <50 如 30->60、20->40、40->80），单次线性扫描，绝不二次翻倍，不改变 game.js 总长度。
+// 这条路径不走任何时钟，直接作用于游戏配置，与 P1/P2 同样是已证实 100% 命中的 dec 原地改写。
+static int BBBoostSpeeds(uint8_t *buf, NSUInteger n) {
+    int hits = 0;
+    for (NSUInteger i = 0; i + 7 < n; i++) {
+        if (memcmp(buf + i, "speed:", 6) != 0) continue;
+        NSUInteger j = i + 6;
+        while (j < n && buf[j] == ' ') j++;
+        NSUInteger s = j;
+        while (j < n && buf[j] >= '0' && buf[j] <= '9') j++;
+        NSUInteger L = j - s;
+        if (L < 1 || L > 4 || j >= n) { i = j; continue; }
+        int v = 0;
+        for (NSUInteger k = s; k < j; k++) v = v * 10 + (buf[k] - '0');
+        char tmp[8];
+        int nl = snprintf(tmp, sizeof(tmp), "%d", v * 2);
+        if (nl == (int)L) {
+            memcpy(buf + s, tmp, L);
+            hits++;
+        }
+        i = j;
+    }
+    BBLog(@"[boost] equal-length speed fields x2 = %d", hits);
+    return hits;
+}
+
 // 核心：对 p 指向的 n 字节 JS 明文做 P1/P2 等长改写（调用方保证 p 可写、n 在门限内）
 // 返回：1 = 本次发生改写；2 = 已是补丁态；0 = 不是目标 JS；-1 = 异常（P1 改了但 P2 异常）
 static int BBPatchMem(uint8_t *p, NSUInteger n) {
@@ -591,7 +619,7 @@ static int BBPatchMem(uint8_t *p, NSUInteger n) {
         memcpy(hit2, gP2N, kP2Len);
         changed = 1;
     }
-    if (changed) return 1;
+    if (changed) { BBBoostSpeeds(p, n); return 1; }
     // P1 已是补丁态且 P2 也已是补丁态（或找不到原串）
     return 2;
 }
@@ -884,16 +912,17 @@ static id BBAppendSpeedBoot(id r, const char *tag) {
     else if ([r isKindOfClass:[NSData class]]) d = (NSData *)r;
     if (!d) return r;
     NSUInteger n = d.length;
-    if (n < kGateMin || n > kGateMax) return r;
-    // 只处理含 __tt_define__ 的小游戏主包
+    if (n < 8900000 || n > 8990000) return r;
     const char *bytes = (const char *)d.bytes;
-    if (!bytes || !strstr(bytes, "__tt_define__")) return r;
-    if (strstr(bytes, "__bbSpeedBoot")) return r;
+    if (!bytes || strstr(bytes, "__bbSpeedBoot")) return r;
     NSMutableData *m = [NSMutableData dataWithCapacity:n + gBBJSSpeedBoot.length];
     [m appendData:d];
     [m appendBytes:gBBJSSpeedBoot.UTF8String length:gBBJSSpeedBoot.length];
     __atomic_fetch_add(&gBBJSBootHits, 1, __ATOMIC_RELAXED);
-    BBLog(@"[boot] appended to %s len=%lu boot=%lu", tag, (unsigned long)n, (unsigned long)gBBJSSpeedBoot.length);
+    BBLog(@"[boot] appended to %s len=%lu boot=%lu tt_define=%d dateNow=%d head=%02x%02x%02x%02x",
+          tag, (unsigned long)n, (unsigned long)gBBJSSpeedBoot.length,
+          strstr(bytes, "__tt_define__") ? 1 : 0, strstr(bytes, "Date.now") ? 1 : 0,
+          (unsigned char)bytes[0], (unsigned char)bytes[1], (unsigned char)bytes[2], (unsigned char)bytes[3]);
     return m;
 }
 
@@ -1942,7 +1971,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v43 (game.js data-tail injection + all-entry JS clock + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v44 (2x equal-length game speed boost + game.js JS clock injection + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
