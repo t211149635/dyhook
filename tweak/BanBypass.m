@@ -565,33 +565,121 @@ static const void *BBMemmem(const void *hay, size_t hlen, const void *nee, size_
 // 只处理乘 2 后位数不变的数字（3 位如 125->250、150->300、100->200、200->400；
 // 2 位且 <50 如 30->60、20->40、40->80），单次线性扫描，绝不二次翻倍，不改变 game.js 总长度。
 // 这条路径不走任何时钟，直接作用于游戏配置，与 P1/P2 同样是已证实 100% 命中的 dec 原地改写。
-static int BBBoostSpeeds(uint8_t *buf, NSUInteger n) {
+// v46 全维度等长加速：只缩放 game.js 业务配置里的数值，严格保持每个数字的字节长度，
+// 因此 game.js 总长度不变、不触发任何长度/哈希校验，也不注入任何代码、不碰原生时钟。
+// 单次进程内只执行一次（gBBBoostDone），绝不会二次翻倍。
+static int gBBBoostDone = 0;
+static const struct { const char *k; size_t kl; double mul; } kBBBoostKeys[] = {
+    {"speed:",         6,  2.0},   // 125->250, 100->200, 90->180
+    {"time:",          5,  0.5},   // 关卡时间轴 272->136, 18-> 9
+    {"spaceTime:",    10,  0.5},   // 出怪间隔 .5->.2
+    {"duration:",      9,  0.5},   // 持续时长
+    {"atkCd:",         6,  0.5},   // 攻击冷却 .5->.2
+    {"interval:",      9,  0.5},   // 间隔
+    {"fireInterval:", 13,  0.5},   // 射速间隔 .15->.08
+    {"delay:",         6,  0.5},   // 延迟
+    {"cd:",            3,  0.5},   // 冷却
+};
+
+// 把数值 nv 格式化成不超过 maxLen 的字串，尽量保持原小数风格（.5 不带前导 0）
+static int BBFormatBoostNum(double nv, int dots, int maxLen, char *out) {
+    if (dots > 0) {
+        for (int dec = dots; dec >= 0; dec--) {
+            char tmp[24];
+            snprintf(tmp, sizeof(tmp), "%.*f", dec, nv);
+            // 原串以 '.' 开头时去掉 "0." 前缀，保持 .x 风格
+            if (tmp[0] == '0' && tmp[1] == '.') memmove(tmp, tmp + 1, strlen(tmp));
+            if ((int)strlen(tmp) <= maxLen) {
+                strcpy(out, tmp);
+                return (int)strlen(tmp);
+            }
+        }
+    }
+    char tmp[24];
+    snprintf(tmp, sizeof(tmp), "%.0f", nv);
+    if ((int)strlen(tmp) <= maxLen) {
+        strcpy(out, tmp);
+        return (int)strlen(tmp);
+    }
+    return 0;
+}
+
+static int BBBoostAll(uint8_t *buf, NSUInteger n) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if ([ud objectForKey:@"BBBoostOn"] && ![ud boolForKey:@"BBBoostOn"]) {
         BBLog(@"[boost] disabled by user (BBSpeedMode=1x)");
         return 0;
     }
-    int hits = 0;
-    for (NSUInteger i = 0; i + 7 < n; i++) {
-        if (memcmp(buf + i, "speed:", 6) != 0) continue;
-        NSUInteger j = i + 6;
+    if (__atomic_exchange_n(&gBBBoostDone, 1, __ATOMIC_ACQ_REL)) {
+        BBLog(@"[boost] already applied this process");
+        return 0;
+    }
+
+    // 硬编码内置全局倍率（严格等长）
+    static const char *hardFrom[] = {
+        "this.defaultTimeScale=1.5,this.timeScale=this.defaultTimeScale",
+        "this.timeScaleMap={1:1,2:1.3,3:3}"
+    };
+    static const char *hardTo[] = {
+        "this.defaultTimeScale=9.5,this.timeScale=this.defaultTimeScale",
+        "this.timeScaleMap={1:3,2:6.5,3:9}"
+    };
+    int hardHits = 0;
+    for (int h = 0; h < 2; h++) {
+        size_t hl = strlen(hardFrom[h]);
+        for (NSUInteger i = 0; i + hl <= n; i++) {
+            if (memcmp(buf + i, hardFrom[h], hl) == 0) {
+                memcpy(buf + i, hardTo[h], hl);
+                hardHits++;
+                break;
+            }
+        }
+    }
+
+    // 数值字段单次线性扫描；每个匹配位置只处理一个 key，跳过整个数字，绝不二次改写
+    int counts[9] = {0};
+    NSUInteger i = 0;
+    static const int nKeys = (int)(sizeof(kBBBoostKeys) / sizeof(kBBBoostKeys[0]));
+    while (i + 3 < n) {
+        int ki = -1;
+        for (int k = 0; k < nKeys; k++) {
+            size_t kl = kBBBoostKeys[k].kl;
+            if (i + kl < n && memcmp(buf + i, kBBBoostKeys[k].k, kl) == 0) { ki = k; break; }
+        }
+        if (ki < 0) { i++; continue; }
+        size_t kl = kBBBoostKeys[ki].kl;
+        NSUInteger j = i + kl;
         while (j < n && buf[j] == ' ') j++;
         NSUInteger s = j;
-        while (j < n && buf[j] >= '0' && buf[j] <= '9') j++;
+        int digits = 0, dots = 0;
+        while (j < n && ((buf[j] >= '0' && buf[j] <= '9') || (buf[j] == '.' && dots == 0))) {
+            if (buf[j] == '.') dots++;
+            else digits++;
+            j++;
+        }
+        if (digits == 0 || j >= n) { i += kl; continue; }
         NSUInteger L = j - s;
-        if (L < 1 || L > 4 || j >= n) { i = j; continue; }
-        int v = 0;
-        for (NSUInteger k = s; k < j; k++) v = v * 10 + (buf[k] - '0');
-        char tmp[8];
-        int nl = snprintf(tmp, sizeof(tmp), "%d", v * 2);
-        if (nl == (int)L) {
-            memcpy(buf + s, tmp, L);
-            hits++;
+        if (L > 8) { i = j; continue; }
+        char num[16];
+        memcpy(num, buf + s, L);
+        num[L] = 0;
+        double v = strtod(num, NULL);
+        double nv = v * kBBBoostKeys[ki].mul;
+        char out[16];
+        int ol = BBFormatBoostNum(nv, dots, (int)L, out);
+        if (ol > 0 && ol <= (int)L) {
+            // 前导空格补齐，保持该字段总字节长度完全不变
+            for (int pad = 0; pad < (int)L - ol; pad++) buf[s + pad] = ' ';
+            memcpy(buf + s + (L - ol), out, (size_t)ol);
+            counts[ki]++;
         }
         i = j;
     }
-    BBLog(@"[boost] equal-length speed fields x2 = %d", hits);
-    return hits;
+    int total = 0;
+    for (int k = 0; k < nKeys; k++) total += counts[k];
+    BBLog(@"[boost] equal-length fields total=%d hard=%d speed=%d time=%d spaceTime=%d atkCd=%d duration=%d cd=%d interval=%d fireInterval=%d delay=%d",
+          total, hardHits, counts[0], counts[1], counts[2], counts[5], counts[3], counts[8], counts[6], counts[7], counts[4]);
+    return total;
 }
 
 // 核心：对 p 指向的 n 字节 JS 明文做 P1/P2 等长改写（调用方保证 p 可写、n 在门限内）
@@ -624,7 +712,7 @@ static int BBPatchMem(uint8_t *p, NSUInteger n) {
         memcpy(hit2, gP2N, kP2Len);
         changed = 1;
     }
-    if (changed) { BBBoostSpeeds(p, n); return 1; }
+    if (changed) { BBBoostAll(p, n); return 1; }
     // P1 已是补丁态且 P2 也已是补丁态（或找不到原串）
     return 2;
 }
@@ -911,42 +999,13 @@ static int gBBJSBootHits = 0;
 // 返回的 8,943,568 字节 game.js 数据（[patch] dec NSMutableData 原地改写成功 len=8943568）。
 // 这里在这份数据尾部直接追加 JS 虚拟时钟（不改原对象、返回新的 NSMutableData），
 // 绕开所有 evaluateScript 入口和原始 size 限制，确保 bootstrap 一定随 game.js 执行。
-static id BBAppendSpeedBoot(id r, const char *tag) {
-    NSData *d = nil;
-    if ([r isKindOfClass:[NSMutableData class]]) d = (NSMutableData *)r;
-    else if ([r isKindOfClass:[NSData class]]) d = (NSData *)r;
-    if (!d) return r;
-    NSUInteger n = d.length;
-    if (n < 8900000 || n > 8990000) return r;
-    const char *bytes = (const char *)d.bytes;
-    if (!bytes || strstr(bytes, "__bbSpeedBoot")) return r;
-    NSMutableData *m = [NSMutableData dataWithCapacity:n + gBBJSSpeedBoot.length];
-    [m appendData:d];
-    [m appendBytes:gBBJSSpeedBoot.UTF8String length:gBBJSSpeedBoot.length];
-    __atomic_fetch_add(&gBBJSBootHits, 1, __ATOMIC_RELAXED);
-    BBLog(@"[boot] appended to %s len=%lu boot=%lu tt_define=%d dateNow=%d head=%02x%02x%02x%02x",
-          tag, (unsigned long)n, (unsigned long)gBBJSSpeedBoot.length,
-          strstr(bytes, "__tt_define__") ? 1 : 0, strstr(bytes, "Date.now") ? 1 : 0,
-          (unsigned char)bytes[0], (unsigned char)bytes[1], (unsigned char)bytes[2], (unsigned char)bytes[3]);
-    return m;
-}
+static __weak id gBBGameQJCtx = nil;
+static __weak id gBBGameJSCtx = nil;
+static int gBBJSBootHits = 0;
 
-static id BBPrependSpeedBoot(id script) {
-    NSString *s = nil;
-    BOOL isData = NO;
-    if ([script isKindOfClass:[NSString class]]) s = (NSString *)script;
-    else if ([script isKindOfClass:[NSData class]]) {
-        s = [[NSString alloc] initWithData:(NSData *)script encoding:NSUTF8StringEncoding];
-        isData = YES;
-    }
-    if (!s || s.length < kGateMin || s.length > kGateMax) return script;
-    if ([s containsString:@"__bbSpeedBoot"]) return script;
-    NSString *out = [gBBJSSpeedBoot stringByAppendingString:s];
-    __atomic_fetch_add(&gBBJSBootHits, 1, __ATOMIC_RELAXED);
-    BBLog(@"[qj] speed boot injected len=%lu boot=%lu", (unsigned long)s.length, (unsigned long)gBBJSSpeedBoot.length);
-    if (isData) return [out dataUsingEncoding:NSUTF8StringEncoding];
-    return out;
-}
+static id BBAppendSpeedBoot(id r, const char *tag) { (void)tag; return r; }  // v46: 禁用尾部注入，保证长度严格不变
+
+static id BBPrependSpeedBoot(id script) { return script; }  // v46: 禁用前置注入
 
 // 1) BDPPkgFileDecrypter -decryptFileWithName:data:  （返回完整明文 8.9MB）
 static id (*gO_dec)(id, SEL, id, id) = NULL;
@@ -1993,7 +2052,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v45 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v46 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
