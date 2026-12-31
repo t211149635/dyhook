@@ -997,12 +997,7 @@ static int gBBJSBootHits = 0;
 // v43 关键：真机 banbypass(2).log 证实 BDPQJContext/C 等 evaluateScript 入口全部未命中
 // （jsBoot=0），唯一 100% 命中的游戏明文入口是 BDPPkgFileDecrypter / BDPODRXLoader
 // 返回的 8,943,568 字节 game.js 数据（[patch] dec NSMutableData 原地改写成功 len=8943568）。
-// 这里在这份数据尾部直接追加 JS 虚拟时钟（不改原对象、返回新的 NSMutableData），
-// 绕开所有 evaluateScript 入口和原始 size 限制，确保 bootstrap 一定随 game.js 执行。
-static __weak id gBBGameQJCtx = nil;
-static __weak id gBBGameJSCtx = nil;
-static int gBBJSBootHits = 0;
-
+// v46: 下面两个 bootstrap 函数已停用（纯等长数值改写，保证 game.js 长度严格不变）
 static id BBAppendSpeedBoot(id r, const char *tag) { (void)tag; return r; }  // v46: 禁用尾部注入，保证长度严格不变
 
 static id BBPrependSpeedBoot(id script) { return script; }  // v46: 禁用前置注入
