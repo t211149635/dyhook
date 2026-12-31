@@ -1,4 +1,4 @@
-// BanBypass.m v35 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v36 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -61,6 +61,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <mach/mach_time.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/fixup-chains.h>
@@ -1401,8 +1402,8 @@ static void BBApplySpeedUI(double s);
     [self.btnPlus addTarget:self action:@selector(onBtnUp) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel];
     [self.view addSubview:self.btnPlus];
 
-    self.btnFold = [self bbMKButton:@"v" w:36 bg:[UIColor colorWithRed:0.26 green:0.26 blue:0.30 alpha:1.0]];
-    [self.btnFold addTarget:self action:@selector(onFoldTap) forControlEvents:UIControlEventTouchUpInside];
+    self.btnFold = [self bbMKButton:@"⇄" w:36 bg:[UIColor colorWithRed:0.26 green:0.26 blue:0.30 alpha:1.0]];
+    [self.btnFold addTarget:self action:@selector(onMoveTap) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.btnFold];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
@@ -1416,39 +1417,26 @@ static void BBApplySpeedUI(double s);
 }
 
 - (void)relayout {
-    CGFloat W = self.collapsed ? 88.0 : 196.0;
-    CGFloat H = 40.0;
+    // v36: 面板永不折叠/隐藏，v 键改为循环换角落，避免"隐藏后找不到"
+    CGFloat W = 196.0, H = 40.0;
     self.view.frame = CGRectMake(0, 0, W, H);
     if (gBBPanelWin) {
         CGRect wf = gBBPanelWin.frame;
-        CGFloat cx = wf.origin.x + wf.size.width / 2.0;
-        wf.origin.x = cx - W / 2.0;
         wf.size.width = W;
         wf.size.height = H;
         gBBPanelWin.frame = wf;
     }
-    if (self.collapsed) {
-        self.btnMinus.hidden = YES;
-        self.btnPlus.hidden = YES;
-        self.spdLabel.hidden = YES;
-        self.btnFold.hidden = NO;
-        self.btnFold.frame = CGRectMake(6, 4, 76, 32);
-        [self.btnFold setTitle:@"▶ SPD" forState:UIControlStateNormal];
-        self.btnFold.backgroundColor = [UIColor colorWithRed:0.14 green:0.45 blue:0.32 alpha:1.0];
-        self.btnFold.titleLabel.font = [UIFont boldSystemFontOfSize:14];
-    } else {
-        self.btnMinus.hidden = NO;
-        self.btnPlus.hidden = NO;
-        self.spdLabel.hidden = NO;
-        self.btnFold.hidden = NO;
-        self.btnMinus.frame = CGRectMake(6, 4, 38, 32);
-        self.spdLabel.frame = CGRectMake(46, 4, 62, 32);
-        self.btnPlus.frame = CGRectMake(110, 4, 38, 32);
-        self.btnFold.frame = CGRectMake(154, 4, 36, 32);
-        [self.btnFold setTitle:@"v" forState:UIControlStateNormal];
-        self.btnFold.backgroundColor = [UIColor colorWithRed:0.26 green:0.26 blue:0.30 alpha:1.0];
-        self.btnFold.titleLabel.font = [UIFont boldSystemFontOfSize:18];
-    }
+    self.btnMinus.hidden = NO;
+    self.btnPlus.hidden = NO;
+    self.spdLabel.hidden = NO;
+    self.btnFold.hidden = NO;
+    self.btnMinus.frame = CGRectMake(6, 4, 38, 32);
+    self.spdLabel.frame = CGRectMake(46, 4, 62, 32);
+    self.btnPlus.frame = CGRectMake(110, 4, 38, 32);
+    self.btnFold.frame = CGRectMake(154, 4, 36, 32);
+    [self.btnFold setTitle:@"⇄" forState:UIControlStateNormal];
+    self.btnFold.backgroundColor = [UIColor colorWithRed:0.26 green:0.26 blue:0.30 alpha:1.0];
+    self.btnFold.titleLabel.font = [UIFont boldSystemFontOfSize:18];
     [self refreshLabel];
 }
 
@@ -1479,10 +1467,21 @@ static void BBApplySpeedUI(double s);
     [self startRepeat:0.25];
 }
 - (void)onBtnUp { [self stopRepeat]; }
-- (void)onFoldTap {
-    self.collapsed = !self.collapsed;
+- (void)onMoveTap {
     [self stopRepeat];
-    [self relayout];
+    UIWindow *w = gBBPanelWin;
+    if (!w) return;
+    CGRect b = w.windowScene ? w.windowScene.coordinateSpace.bounds : [UIScreen mainScreen].bounds;
+    CGFloat x = w.frame.origin.x, y = w.frame.origin.y;
+    CGFloat right = b.size.width - w.frame.size.width - 10.0;
+    CGFloat bottom = b.size.height - w.frame.size.height - 90.0;
+    // 右上 -> 右下 -> 左上 -> 左下 -> 右上
+    if (x > b.size.width / 2.0 && y < b.size.height / 2.0) { x = right; y = bottom; }
+    else if (x > b.size.width / 2.0) { x = 10.0; y = 64.0; }
+    else if (y < b.size.height / 2.0) { x = 10.0; y = bottom; }
+    else { x = right; y = 64.0; }
+    w.frame = CGRectMake(x, y, w.frame.size.width, w.frame.size.height);
+    BBLog(@"[panel] move to %.0f,%.0f", x, y);
 }
 - (void)onResetTap { BBApplySpeedUI(1.0); }
 - (void)onPan:(UIPanGestureRecognizer *)g {
@@ -1616,18 +1615,38 @@ static BBGOTTarget gBBGOTTargets[] = {
 };
 static const int gBBGOTTargetCount = (int)(sizeof(gBBGOTTargets) / sizeof(gBBGOTTargets[0]));
 
-static void BBWriteSlot(void *slotAddr, void *newVal) {
+static int BBWriteSlot(void *slotAddr, void *newVal) {
     uintptr_t pg = (uintptr_t)slotAddr & ~(uintptr_t)(16384 - 1);
-    if (mprotect((void *)pg, 16384, PROT_READ | PROT_WRITE) == 0) {
-        __atomic_store_n((void **)slotAddr, newVal, __ATOMIC_RELEASE);
-        // 不恢复只读：保持可写，避免后续dyld再绑定时冲突；页仍属该image私有页
+    int ok = (mprotect((void *)pg, 16384, PROT_READ | PROT_WRITE) == 0);
+    if (!ok) {
+        kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)pg, 16384, 0,
+                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        ok = (kr == KERN_SUCCESS);
     }
+    if (!ok) return 0;
+    __atomic_store_n((void **)slotAddr, newVal, __ATOMIC_RELEASE);
+    // 不恢复只读：保持可写，避免后续dyld再绑定时冲突；页仍属该image私有页
+    return 1;
+}
+
+// v36 关键修复：chained-fixups 的 chain 字在 dyld 完成绑定后，内存中已被真实函数地址覆盖，
+// 必须从磁盘原文件逐页读取 chain 字节来解析 bind/ordinal/next，再按同一偏移算出内存槽地址写入。
+// v35 误读了内存槽，导致 isBind/ord 全错、slots=0，变速完全无效。
+static uintptr_t gBBGotSeen[1024];
+static int gBBGotSeenCnt = 0;
+static int BBGotAlreadySeen(uintptr_t mh) {
+    for (int i = 0; i < gBBGotSeenCnt; i++) if (gBBGotSeen[i] == mh) return 1;
+    return 0;
+}
+static void BBGotMarkSeen(uintptr_t mh) {
+    if (gBBGotSeenCnt < 1024 && !BBGotAlreadySeen(mh)) gBBGotSeen[gBBGotSeenCnt++] = mh;
 }
 
 static void BBRebindImage(uint32_t imgIdx) {
     const struct mach_header *mh = _dyld_get_image_header(imgIdx);
     const char *path = _dyld_get_image_name(imgIdx);
     if (!mh || !path || mh->magic != MH_MAGIC_64) return;
+    if (BBGotAlreadySeen((uintptr_t)mh)) return;
     const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
     const struct load_command *lc = (const struct load_command *)(mh64 + 1);
     struct linkedit_data_command cfcmd;
@@ -1648,17 +1667,17 @@ static void BBRebindImage(uint32_t imgIdx) {
     uint8_t *buf = (uint8_t *)malloc(cfcmd.datasize);
     if (!buf) { close(fd); return; }
     ssize_t got = pread(fd, buf, cfcmd.datasize, cfcmd.dataoff);
-    close(fd);
-    if (got != (ssize_t)cfcmd.datasize) { free(buf); return; }
+    if (got != (ssize_t)cfcmd.datasize) { free(buf); close(fd); return; }
 
     struct dyld_chained_fixups_header *fh = (struct dyld_chained_fixups_header *)buf;
-    if (fh->fixups_version != 0) { free(buf); return; }
+    if (fh->fixups_version != 0) { free(buf); close(fd); return; }
     const char *starts = (const char *)buf + fh->starts_offset;
     const char *imports = (const char *)buf + fh->imports_offset;
     const char *symbols = (const char *)buf + fh->symbols_offset;
     uint32_t icnt = fh->imports_count;
     int impStride = (fh->imports_format == DYLD_CHAINED_IMPORT_ADDEND64) ? 16 :
                     ((fh->imports_format == DYLD_CHAINED_IMPORT_ADDEND) ? 8 : 4);
+    for (int k = 0; k < gBBGOTTargetCount; k++) gBBGOTTargets[k].ordinal = 0xFFFFFFFFu;
     int matched = 0;
     for (uint32_t i = 0; i < icnt; i++) {
         uint32_t nameOff = 0;
@@ -1679,12 +1698,13 @@ static void BBRebindImage(uint32_t imgIdx) {
             }
         }
     }
-    if (matched == 0) { free(buf); return; }
+    BBGotMarkSeen((uintptr_t)mh);
+    if (matched == 0) { free(buf); close(fd); return; }
 
     const struct dyld_chained_starts_in_image *si = (const struct dyld_chained_starts_in_image *)starts;
     uint32_t segCount = si->seg_count;
     uintptr_t imgBase = (uintptr_t)mh;
-    int bound = 0;
+    int bound = 0, mprotFail = 0;
     for (uint32_t s = 0; s < segCount; s++) {
         uint32_t so = si->seg_info_offset[s];
         if (so == 0) continue;
@@ -1695,16 +1715,21 @@ static void BBRebindImage(uint32_t imgIdx) {
         if (fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND || fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 ||
             fmt == 13 /* DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE */) stride = 8;
         else if (fmt != DYLD_CHAINED_PTR_64 && fmt != DYLD_CHAINED_PTR_64_OFFSET) continue;
-        uintptr_t segBase = imgBase + (uintptr_t)seg->segment_offset;
         uint32_t psz = seg->page_size;
+        if (psz == 0 || psz > 65536) continue;
+        uint8_t *pageDisk = (uint8_t *)malloc(psz);
+        if (!pageDisk) continue;
+        uint64_t segFileOff = (uint64_t)seg->segment_offset;
+        uintptr_t segBase = imgBase + (uintptr_t)segFileOff;
         for (uint32_t pg = 0; pg < seg->page_count; pg++) {
             uint16_t startOff = seg->page_start[pg];
-            if (startOff == DYLD_CHAINED_PTR_START_NONE || (startOff & DYLD_CHAINED_PTR_START_MULTI)) continue;
+            if (startOff == 0xFFFF || (startOff & 0x8000)) continue; // NONE / MULTI
+            uint64_t pageFileOff = segFileOff + (uint64_t)pg * psz;
+            if (pread(fd, pageDisk, psz, (off_t)pageFileOff) != (ssize_t)psz) continue;
             uint32_t cur = startOff;
-            uintptr_t pageBase = segBase + (uintptr_t)pg * psz;
             for (int guard = 0; guard < 4096; guard++) {
-                uintptr_t slot = pageBase + cur;
-                uint64_t raw = *(volatile uint64_t *)slot;
+                if ((size_t)cur + 8 > psz) break;
+                uint64_t raw = *(const uint64_t *)(pageDisk + cur); // 磁盘原始 chain 字
                 uint64_t next = 0;
                 uint32_t ord = 0xFFFFFFFFu;
                 int isBind = 0;
@@ -1720,8 +1745,9 @@ static void BBRebindImage(uint32_t imgIdx) {
                 if (isBind && ord < icnt) {
                     for (int k = 0; k < gBBGOTTargetCount; k++) {
                         if (gBBGOTTargets[k].ordinal == ord) {
-                            BBWriteSlot((void *)slot, gBBGOTTargets[k].fn);
-                            bound++;
+                            if (BBWriteSlot((void *)(segBase + (uintptr_t)pg * psz + cur),
+                                            gBBGOTTargets[k].fn)) bound++;
+                            else mprotFail++;
                             break;
                         }
                     }
@@ -1731,20 +1757,28 @@ static void BBRebindImage(uint32_t imgIdx) {
                 if (cur >= psz) break;
             }
         }
+        free(pageDisk);
     }
     free(buf);
-    if (bound > 0) {
+    close(fd);
+    if (bound > 0 || mprotFail > 0) {
         __atomic_fetch_add(&gBBCntGot, (uint64_t)bound, __ATOMIC_RELAXED);
-        BBLog(@"[got] rebind %s slots=%d", path, bound);
+        BBLog(@"[got] rebind %s slots=%d fail=%d", path, bound, mprotFail);
     }
 }
 
 static void BBInstallGOTRebind(void) {
     BBLoadTimers();
     uint32_t n = _dyld_image_count();
-    if (n > 40) n = 40;
     for (uint32_t i = 0; i < n; i++) BBRebindImage(i);
     BBLog(@"[got] done total=%llu", (unsigned long long)__atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED));
+    // 延迟补扫：捕获进入游戏后动态加载的 framework / 小游戏引擎 dylib
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        uint32_t n2 = _dyld_image_count();
+        for (uint32_t i = 0; i < n2; i++) BBRebindImage(i);
+        BBLog(@"[got] late total=%llu", (unsigned long long)__atomic_load_n(&gBBCntGot, __ATOMIC_RELAXED));
+    });
 }
 
 // ---------------- 状态汇总（每 10 秒一行） ----------------
@@ -1787,7 +1821,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v35 (in-place ban patch + chained-fixups GOT clock speed + persistent UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v36 (disk chained-fixups GOT clock speed + non-hideable UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
