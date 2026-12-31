@@ -1633,9 +1633,7 @@ static void BBApplySpeedUI(double s);
     BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"2x" : @"1x");
     @try {
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"游戏加速"
-            message:on ? @"已切换为 2x 加速
-退出游戏重进生效" : @"已恢复原速
-退出游戏重进生效"
+            message:on ? @"已切换为 2x 加速\n退出游戏重进生效" : @"已恢复原速\n退出游戏重进生效"
             preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:ac animated:YES completion:nil];
