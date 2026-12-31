@@ -1,4 +1,4 @@
-// BanBypass.m v36 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v37 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -66,6 +66,7 @@
 #include <mach-o/getsect.h>
 #include <mach-o/fixup-chains.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <pthread.h>
 #include <math.h>
 
@@ -1111,56 +1112,84 @@ static inline uint64_t BBNsToTicks(uint64_t ns) {
     return (uint64_t)(((__uint128_t)ns * gBBTimebase.denom) / gBBTimebase.numer);
 }
 
-// 关键修复（v33 启动闪退根因）：__DATA,__interpose 会让 dlsym(RTLD_DEFAULT, ...)
-// 返回我们自己的 replacement，导致 BBGtod -> gBBRealGtod(=BBGtod) 无限递归、栈溢出。
-// 改为从 libSystem.B.dylib 的显式句柄解析，并逐一验证不等于自身；解析不到就禁用缩放，
-// 保证任何情况下都不会递归，App 启动 100% 稳定。
-static void *BBResolveReal(const char *name, const void *selfFn) {
-    static void *hSys = NULL;
-    static int triedSys = 0;
-    if (!triedSys) {
-        triedSys = 1;
-        hSys = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW | RTLD_LOCAL);
-    }
-    void *p = hSys ? dlsym(hSys, name) : NULL;
-    if (p && p != selfFn) return p;
-    p = dlsym(RTLD_NEXT, name);
-    if (p && p != selfFn) return p;
-    gBBTimeSafe = 0;
-    return NULL;
+// v37 确定性修复（依据 banbypass(2).log）：
+//   v36 的 GOT 重绑 12 槽全部成功（slots=12 fail=0，gtod 计数 18 万次），但 safe=0、
+//   gBBReal* 全为 NULL —— iOS 沙盒下 dlopen("/usr/lib/libSystem.B.dylib") 与
+//   dlsym(RTLD_NEXT,...) 在 __interpose 生效时均失败，导致 BBGtod 直接 return -1，
+//   倍率再高也无法缩放。
+//   这里彻底去掉对 dlsym/dlopen 的依赖：真实墙钟走 BSD 系统调用 SYS_gettimeofday，
+//   真实单调钟走 arm64 寄存器 CNTVCT_EL0，全部自包含、零递归、不可能解析失败。
+#ifndef SYS_gettimeofday
+#define SYS_gettimeofday 116
+#endif
+
+static inline uint64_t BBRealCntvct(void) {
+    uint64_t v = 0;
+    __asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(v));
+    return v;
 }
+static inline int64_t BBRealWallUsSys(void) {
+    struct timeval tv; memset(&tv, 0, sizeof(tv));
+    if (syscall(SYS_gettimeofday, &tv, NULL) != 0) return 0;
+    return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+}
+static inline uint64_t BBRealMonoNsSys(void) {
+    uint64_t t = BBRealCntvct();
+    if (gBBTimebase.numer && gBBTimebase.denom)
+        return (uint64_t)(((__uint128_t)t * gBBTimebase.numer) / gBBTimebase.denom);
+    return t;
+}
+static int BBRealGtodSys(struct timeval *tv, void *tz) {
+    (void)tz;
+    if (!tv) return 0;
+    int64_t us = BBRealWallUsSys();
+    if (us == 0) return -1;
+    tv->tv_sec = (time_t)(us / 1000000LL);
+    tv->tv_usec = (suseconds_t)(us % 1000000LL);
+    return 0;
+}
+static int BBRealCgSys(clockid_t clk, struct timespec *ts) {
+    if (!ts) return 0;
+    if ((int)clk == 0) { // CLOCK_REALTIME
+        int64_t us = BBRealWallUsSys();
+        ts->tv_sec = (time_t)(us / 1000000LL);
+        ts->tv_nsec = (long)((us % 1000000LL) * 1000LL);
+    } else {
+        uint64_t ns = BBRealMonoNsSys();
+        ts->tv_sec = (time_t)(ns / 1000000000ULL);
+        ts->tv_nsec = (long)(ns % 1000000000ULL);
+    }
+    return 0;
+}
+static uint64_t BBRealNsecSys(clockid_t clk) {
+    if ((int)clk == 0) return (uint64_t)BBRealWallUsSys() * 1000ULL;
+    return BBRealMonoNsSys();
+}
+static double BBRealCFAbsSys(void) {
+    // kCFAbsoluteTimeIntervalSince1970 = 978307200.0
+    return (double)BBRealWallUsSys() / 1000000.0 - 978307200.0;
+}
+
 static void BBLoadTimers(void) {
     if (gBBRealGtod) return;
-    gBBRealGtod = (int (*)(struct timeval *, void *))BBResolveReal("gettimeofday", (const void *)&BBGtod);
-    gBBRealCg = (int (*)(clockid_t, struct timespec *))BBResolveReal("clock_gettime", (const void *)&BBCg);
-    gBBRealNsecNp = (uint64_t (*)(clockid_t))BBResolveReal("clock_gettime_nsec_np", (const void *)&BBNsecNp);
-    gBBRealMachAbs = (uint64_t (*)(void))BBResolveReal("mach_absolute_time", (const void *)&BBMachTicks);
-    gBBRealMachCont = (uint64_t (*)(void))BBResolveReal("mach_continuous_time", (const void *)&BBMachCont);
-    {
-        void *hCF = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW | RTLD_LOCAL);
-        void *p = hCF ? dlsym(hCF, "CFAbsoluteTimeGetCurrent") : NULL;
-        if (p && p != (const void *)&BBCFAbs) gBBRealCFAbs = (double (*)(void))p;
-    }
     mach_timebase_info(&gBBTimebase);
     if (gBBTimebase.numer == 0 || gBBTimebase.denom == 0) {
         gBBTimebase.numer = 125; gBBTimebase.denom = 3;
     }
+    gBBRealGtod    = &BBRealGtodSys;
+    gBBRealCg      = &BBRealCgSys;
+    gBBRealNsecNp  = &BBRealNsecSys;
+    gBBRealMachAbs = &BBRealCntvct;
+    gBBRealMachCont= &BBRealCntvct;
+    gBBRealCFAbs   = &BBRealCFAbsSys;
+    gBBTimeSafe = 1;
 }
 
 static int64_t BBRealWallUs(void) {
-    if (!gBBRealGtod) return 0;
-    struct timeval tv; memset(&tv, 0, sizeof(tv));
-    if (gBBRealGtod(&tv, NULL) != 0) return 0;
-    return (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+    return BBRealWallUsSys();
 }
 static int64_t BBRealMonoNs(void) {
-    if (gBBRealCg) {
-        struct timespec ts; memset(&ts, 0, sizeof(ts));
-        if (gBBRealCg(CLOCK_MONOTONIC, &ts) == 0)
-            return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-    }
-    if (gBBRealMachAbs) return (int64_t)BBTicksToNs(gBBRealMachAbs());
-    return 0;
+    return (int64_t)BBRealMonoNsSys();
 }
 
 static int BBGtod(struct timeval *tv, void *tz) {
@@ -1821,7 +1850,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v36 (disk chained-fixups GOT clock speed + non-hideable UIKit panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v37 (syscall/CNTVCT real clock + GOT speed + non-hideable panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
