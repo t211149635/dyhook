@@ -1,4 +1,4 @@
-// BanBypass.m v41 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v42 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -868,8 +868,9 @@ static BOOL BBHookOne(const char *clsName, const char *selName, IMP hook, void *
 // 已被本 dylib hook。v41 直接在该入口对游戏大脚本前置拼接一段 JS 虚拟时钟，
 // 接管游戏 JS 世界的 Date.now / performance.now / requestAnimationFrame，
 // 原生悬浮窗通过 gBBGameQJCtx 调用 __bbSetSpeed 实时改倍率。
-static NSString * const gBBJSSpeedBoot = @";(function(){var G=(typeof globalThis!=='undefined')?globalThis:(typeof window!=='undefined'?window:this);if(G.__bbSpeedBoot)return;G.__bbSpeedBoot=1;var SP=1;try{var v=parseFloat(G.localStorage&&G.localStorage.getItem('bb_speed'));if(v>=0.25&&v<=8)SP=v;}catch(e){}var rDate=Date.now.bind(Date);var rPerf=(typeof performance!=='undefined'&&performance.now)?performance.now.bind(performance):null;var rDLast=rDate(),vDate=rDLast;var rP0=rPerf?rPerf():0,rPLast=rP0,vPerf=rP0;var lastPoll=rDLast;function poll(){var r=rDate();if(r-lastPoll>=250){lastPoll=r;try{var v=parseFloat(G.localStorage&&G.localStorage.getItem('bb_speed'));if(v>=0.25&&v<=8&&v!==SP){SP=v;G.__bbSpeed=SP;}}catch(e){}}}function tick(){poll();var r=rDate(),dt=r-rDLast;if(dt<0)dt=0;if(dt>500)dt=500;rDLast=r;vDate+=dt*SP;if(rPerf){var p=rPerf(),dp=p-rPLast;if(dp<0)dp=0;if(dp>500)dp=500;rPLast=p;vPerf+=dp*SP;}}try{Date.now=function(){tick();return Math.floor(vDate);};}catch(e){}if(rPerf){try{performance.now=function(){tick();return vPerf;};}catch(e){}}var raf=G.requestAnimationFrame?G.requestAnimationFrame.bind(G):null;if(raf){G.requestAnimationFrame=function(cb){return raf(function(){tick();return cb(vPerf);});};}G.__bbSetSpeed=function(s){s=Number(s);if(!isFinite(s))s=1;s=Math.round(Math.max(0.25,Math.min(8,s))*4)/4;SP=s;G.__bbSpeed=s;try{G.localStorage&&G.localStorage.setItem('bb_speed',String(s));}catch(e){}return s;};G.__bbGetSpeed=function(){return SP;};G.__bbSpeed=SP;})();";
+static NSString * const gBBJSSpeedBoot = @";(function(){var G=(typeof globalThis!=='undefined')?globalThis:(typeof window!=='undefined'?window:this);if(G.__bbSpeedBoot)return;G.__bbSpeedBoot=1;var SP=1;try{var v=parseFloat(G.localStorage&&G.localStorage.getItem('bb_speed'));if(v>=0.25&&v<=8)SP=v;}catch(e){}var rDate=Date.now.bind(Date);var rPerf=(typeof performance!=='undefined'&&performance.now)?performance.now.bind(performance):null;var rDLast=rDate(),vDate=rDLast;var rP0=rPerf?rPerf():0,rPLast=rP0,vPerf=rP0;var lastPoll=rDLast;function poll(){var r=rDate();if(r-lastPoll>=250){lastPoll=r;try{var v=parseFloat(G.localStorage&&G.localStorage.getItem('bb_speed'));if(v>=0.25&&v<=8&&v!==SP){SP=v;G.__bbSpeed=SP;}}catch(e){}}}function tick(){poll();var r=rDate(),dt=r-rDLast;if(dt<0)dt=0;if(dt>500)dt=500;rDLast=r;vDate+=dt*SP;if(rPerf){var p=rPerf(),dp=p-rPLast;if(dp<0)dp=0;if(dp>500)dp=500;rPLast=p;vPerf+=dp*SP;}}try{Date.now=function(){tick();return Math.floor(vDate);};}catch(e){}if(rPerf){try{performance.now=function(){tick();return vPerf;};}catch(e){}}var raf=G.requestAnimationFrame?G.requestAnimationFrame.bind(G):null;if(raf){G.requestAnimationFrame=function(cb){return raf(function(){tick();return cb(vPerf);});};}var rST=G.setTimeout?G.setTimeout.bind(G):null;var rSI=G.setInterval?G.setInterval.bind(G):null;if(rST){G.setTimeout=function(fn,d){return rST(fn,SP===1?d:Math.max(1,Math.round((Number(d)||0)/SP)));};}if(rSI){G.setInterval=function(fn,d){return rSI(fn,SP===1?d:Math.max(1,Math.round((Number(d)||0)/SP)));};}G.__bbSetSpeed=function(s){s=Number(s);if(!isFinite(s))s=1;s=Math.round(Math.max(0.25,Math.min(8,s))*4)/4;SP=s;G.__bbSpeed=s;try{G.localStorage&&G.localStorage.setItem('bb_speed',String(s));}catch(e){}return s;};G.__bbGetSpeed=function(){return SP;};G.__bbSpeed=SP;})();";
 static __weak id gBBGameQJCtx = nil;
+static __weak id gBBGameJSCtx = nil;
 static int gBBJSBootHits = 0;
 
 static id BBPrependSpeedBoot(id script) {
@@ -884,7 +885,7 @@ static id BBPrependSpeedBoot(id script) {
     if ([s containsString:@"__bbSpeedBoot"]) return script;
     NSString *out = [gBBJSSpeedBoot stringByAppendingString:s];
     __atomic_fetch_add(&gBBJSBootHits, 1, __ATOMIC_RELAXED);
-    BBLog(@"[qj] speed boot injected scriptLen=%lu bootLen=%lu", (unsigned long)s.length, (unsigned long)gBBJSSpeedBoot.length);
+    BBLog(@"[qj] speed boot injected len=%lu boot=%lu", (unsigned long)s.length, (unsigned long)gBBJSSpeedBoot.length);
     if (isData) return [out dataUsingEncoding:NSUTF8StringEncoding];
     return out;
 }
@@ -915,19 +916,19 @@ static id BBH_Lgd(id self, SEL _cmd, id path, unsigned long long off, unsigned l
 static id (*gO_rtEval)(id, SEL, id, id) = NULL;
 static id BBH_rtEval(id self, SEL _cmd, id script, id completion) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"rt.eval", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); s2 = BBTryPatchArg(@"rt.eval", s2); } @catch (NSException *e) { s2 = script; }
     return gO_rtEval ? gO_rtEval(self, _cmd, s2, completion) : nil;
 }
 static void (*gO_rtLoad)(id, SEL, id, id, id) = NULL;
 static void BBH_rtLoad(id self, SEL _cmd, id script, id fileSource, id completion) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"rt.load", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); s2 = BBTryPatchArg(@"rt.load", s2); } @catch (NSException *e) { s2 = script; }
     if (gO_rtLoad) gO_rtLoad(self, _cmd, s2, fileSource, completion);
 }
 static void (*gO_rtTryLoad)(id, SEL, id, id, id) = NULL;
 static void BBH_rtTryLoad(id self, SEL _cmd, id script, id fileSource, id completion) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"rt.tryLoad", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); s2 = BBTryPatchArg(@"rt.tryLoad", s2); } @catch (NSException *e) { s2 = script; }
     if (gO_rtTryLoad) gO_rtTryLoad(self, _cmd, s2, fileSource, completion);
 }
 
@@ -935,13 +936,13 @@ static void BBH_rtTryLoad(id self, SEL _cmd, id script, id fileSource, id comple
 static id (*gO_jcEval)(id, SEL, id, id) = NULL;
 static id BBH_jcEval(id self, SEL _cmd, id script, id url) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"jc.eval", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); if (s2 != script) gBBGameJSCtx = self; s2 = BBTryPatchArg(@"jc.eval", s2); } @catch (NSException *e) { s2 = script; }
     return gO_jcEval ? gO_jcEval(self, _cmd, s2, url) : nil;
 }
 static id (*gO_jcEval1)(id, SEL, id) = NULL;
 static id BBH_jcEval1(id self, SEL _cmd, id script) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"jc.eval1", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); if (s2 != script) gBBGameJSCtx = self; s2 = BBTryPatchArg(@"jc.eval1", s2); } @catch (NSException *e) { s2 = script; }
     return gO_jcEval1 ? gO_jcEval1(self, _cmd, s2) : nil;
 }
 static id (*gO_qjEval)(id, SEL, id, id) = NULL;
@@ -965,35 +966,40 @@ static id BBH_qjEval1(id self, SEL _cmd, id script) {
     return gO_qjEval1 ? gO_qjEval1(self, _cmd, s2) : nil;
 }
 
-static void BBPushJSSpeed(double s) {
-    id ctx = gBBGameQJCtx;
+static void BBPushOneJSCtx(id ctx, NSString *cmd, double s, const char *tag) {
     if (!ctx) return;
-    NSString *cmd = [NSString stringWithFormat:@"(function(){if(globalThis.__bbSetSpeed)globalThis.__bbSetSpeed(%.4f);})();", s];
     @try {
-        // 直接调原实现，避免再经过 BBH_qjEval1；短脚本不会触发 bootstrap 注入
+        // 直接调原实现，避免再经过 evaluateScript: hook；短脚本不会触发 bootstrap 注入
         if (gO_qjEval1) (void)gO_qjEval1(ctx, @selector(evaluateScript:), cmd);
         else if (gO_qjEval) (void)gO_qjEval(ctx, @selector(evaluateScript:withSourceURL:), cmd, nil);
-        BBLog(@"[speed] js push %.2fx ctx=%p", s, ctx);
+        else if (gO_jcEval1) (void)gO_jcEval1(ctx, @selector(evaluateScript:), cmd);
+        else if (gO_jcEval) (void)gO_jcEval(ctx, @selector(evaluateScript:withSourceURL:), cmd, nil);
+        BBLog(@"[speed] js push %.2fx %s ctx=%p", s, tag, ctx);
     } @catch (NSException *e) { }
+}
+static void BBPushJSSpeed(double s) {
+    NSString *cmd = [NSString stringWithFormat:@"(function(){if(globalThis.__bbSetSpeed)globalThis.__bbSetSpeed(%.4f);})();", s];
+    BBPushOneJSCtx(gBBGameQJCtx, cmd, s, "qj");
+    BBPushOneJSCtx(gBBGameJSCtx, cmd, s, "jc");
 }
 
 // BDPWKGamePage / BDPWebViewPage / BDPAnnieViewPage evaluateScript:completion:
 static void (*gO_wkEval)(id, SEL, id, id) = NULL;
 static void BBH_wkEval(id self, SEL _cmd, id script, id completion) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"wk.eval", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); s2 = BBTryPatchArg(@"wk.eval", s2); } @catch (NSException *e) { s2 = script; }
     if (gO_wkEval) gO_wkEval(self, _cmd, s2, completion);
 }
 static void (*gO_wvEval)(id, SEL, id, id) = NULL;
 static void BBH_wvEval(id self, SEL _cmd, id script, id completion) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"wv.eval", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); s2 = BBTryPatchArg(@"wv.eval", s2); } @catch (NSException *e) { s2 = script; }
     if (gO_wvEval) gO_wvEval(self, _cmd, s2, completion);
 }
 static void (*gO_anEval)(id, SEL, id, id) = NULL;
 static void BBH_anEval(id self, SEL _cmd, id script, id completion) {
     id s2 = script;
-    @try { s2 = BBTryPatchArg(@"an.eval", script); } @catch (NSException *e) { s2 = script; }
+    @try { s2 = BBPrependSpeedBoot(script); s2 = BBTryPatchArg(@"an.eval", s2); } @catch (NSException *e) { s2 = script; }
     if (gO_anEval) gO_anEval(self, _cmd, s2, completion);
 }
 
@@ -1002,7 +1008,7 @@ static void BBH_anEval(id self, SEL _cmd, id script, id completion) {
 static void (*gO_##NAME##_eval)(id, SEL, id, long long, unsigned long long, id) = NULL; \
 static void BBH_##NAME##_eval(id self, SEL _cmd, id script, long long pageID, unsigned long long dest, id completion) { \
     id s2 = script; \
-    @try { s2 = BBTryPatchArg(@TAG, script); } @catch (NSException *e) { s2 = script; } \
+    @try { s2 = BBPrependSpeedBoot(script); s2 = BBTryPatchArg(@TAG, s2); } @catch (NSException *e) { s2 = script; } \
     if (gO_##NAME##_eval) gO_##NAME##_eval(self, _cmd, s2, pageID, dest, completion); \
 }
 
@@ -1905,7 +1911,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v41 (QuickJS game-context JS virtual clock + native panel, no host clock scaling) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v42 (all-entry JS virtual clock + timer scaling + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
