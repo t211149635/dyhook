@@ -1,4 +1,4 @@
-// BanBypass.m v42 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
+// BanBypass.m v43 — iOS 汽水音乐《守了个桥》(appid tt818df7301e82d58b02)
 //   封禁弹窗屏蔽（v27 等长原地补丁）+ 变速悬浮窗（v30 改由 JavaScriptCore 注入，不改 game.js 长度）
 //
 // v28/v29 卡在“正在加载 100%”的根因：宿主/ODRX 加载器按原长度（8,943,568）或原对象校验 game.js，
@@ -873,6 +873,30 @@ static __weak id gBBGameQJCtx = nil;
 static __weak id gBBGameJSCtx = nil;
 static int gBBJSBootHits = 0;
 
+// v43 关键：真机 banbypass(2).log 证实 BDPQJContext/C 等 evaluateScript 入口全部未命中
+// （jsBoot=0），唯一 100% 命中的游戏明文入口是 BDPPkgFileDecrypter / BDPODRXLoader
+// 返回的 8,943,568 字节 game.js 数据（[patch] dec NSMutableData 原地改写成功 len=8943568）。
+// 这里在这份数据尾部直接追加 JS 虚拟时钟（不改原对象、返回新的 NSMutableData），
+// 绕开所有 evaluateScript 入口和原始 size 限制，确保 bootstrap 一定随 game.js 执行。
+static id BBAppendSpeedBoot(id r, const char *tag) {
+    NSData *d = nil;
+    if ([r isKindOfClass:[NSMutableData class]]) d = (NSMutableData *)r;
+    else if ([r isKindOfClass:[NSData class]]) d = (NSData *)r;
+    if (!d) return r;
+    NSUInteger n = d.length;
+    if (n < kGateMin || n > kGateMax) return r;
+    // 只处理含 __tt_define__ 的小游戏主包
+    const char *bytes = (const char *)d.bytes;
+    if (!bytes || !strstr(bytes, "__tt_define__")) return r;
+    if (strstr(bytes, "__bbSpeedBoot")) return r;
+    NSMutableData *m = [NSMutableData dataWithCapacity:n + gBBJSSpeedBoot.length];
+    [m appendData:d];
+    [m appendBytes:gBBJSSpeedBoot.UTF8String length:gBBJSSpeedBoot.length];
+    __atomic_fetch_add(&gBBJSBootHits, 1, __ATOMIC_RELAXED);
+    BBLog(@"[boot] appended to %s len=%lu boot=%lu", tag, (unsigned long)n, (unsigned long)gBBJSSpeedBoot.length);
+    return m;
+}
+
 static id BBPrependSpeedBoot(id script) {
     NSString *s = nil;
     BOOL isData = NO;
@@ -908,6 +932,7 @@ static id BBH_Lgd(id self, SEL _cmd, id path, unsigned long long off, unsigned l
             if (n >= kGateMin && n <= kGateMax) gBBBigReads++;
         }
         r = BBTryPatchData(@"L.gd", r);
+        r = BBAppendSpeedBoot(r, "L.gd");
     } @catch (NSException *e) { }
     return r;
 }
@@ -978,6 +1003,12 @@ static void BBPushOneJSCtx(id ctx, NSString *cmd, double s, const char *tag) {
     } @catch (NSException *e) { }
 }
 static void BBPushJSSpeed(double s) {
+    // 同步写入 NSUserDefaults，供 JS 侧 localStorage 轮询兜底（若宿主 localStorage 由 NSUserDefaults 实现）
+    @try {
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setObject:[NSString stringWithFormat:@"%.2f", s] forKey:@"bb_speed"];
+        [ud synchronize];
+    } @catch (NSException *e) { }
     NSString *cmd = [NSString stringWithFormat:@"(function(){if(globalThis.__bbSetSpeed)globalThis.__bbSetSpeed(%.4f);})();", s];
     BBPushOneJSCtx(gBBGameQJCtx, cmd, s, "qj");
     BBPushOneJSCtx(gBBGameJSCtx, cmd, s, "jc");
@@ -1911,7 +1942,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v42 (all-entry JS virtual clock + timer scaling + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v43 (game.js data-tail injection + all-entry JS clock + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
