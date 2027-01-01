@@ -613,21 +613,29 @@ static const char *kBBMainScaleTo =
     "e.setAgentDefaults(4,5,.1,.1,200,20)}},he.j5o20z8a=function(){this.timeScale=1} "
     "                                                         ";
 
-// 从后往前逐处精确替换，避开 memmove 造成的偏移漂移
-static int BBReplaceAllInPlace(uint8_t *buf, NSUInteger n, const char *from, const char *to) {
+// 先收集全部命中偏移，再从后往前逐处替换：
+// end 为当前有效数据上界（主块左移后为 n-14），每处替换后 end += tl-fl，
+// 19 处累计 +14B 恰好扩展到 n，memmove 目标终点永远 <= n，绝不越界、绝不重复命中。
+static int BBReplaceAllInPlace(uint8_t *buf, NSUInteger *endPtr, const char *from, const char *to) {
     size_t fl = strlen(from), tl = strlen(to);
-    int hits = 0;
-    NSUInteger end = n;
-    while (end >= fl) {
-        uint8_t *p = (uint8_t *)BBMemmem(buf, end, from, fl);
+    NSUInteger end = *endPtr;
+    NSUInteger offs[64];
+    int cnt = 0;
+    NSUInteger pos = 0;
+    while (pos + fl <= end && cnt < 64) {
+        uint8_t *p = (uint8_t *)BBMemmem(buf + pos, end - pos, from, fl);
         if (!p) break;
-        NSUInteger off = (NSUInteger)(p - buf);
-        if (tl != fl) memmove(p + tl, p + fl, end - off - fl);
-        memcpy(p, to, tl);
-        hits++;
-        end = off;
+        offs[cnt++] = (NSUInteger)(p - buf);
+        pos = (NSUInteger)(p - buf) + fl;
     }
-    return hits;
+    for (int i = cnt - 1; i >= 0; i--) {
+        uint8_t *p = buf + offs[i];
+        if (tl != fl) memmove(p + tl, p + fl, end - offs[i] - fl);
+        memcpy(p, to, tl);
+        if (tl > fl) end += tl - fl;
+    }
+    *endPtr = end;
+    return cnt;
 }
 
 static int BBBoostLevel(void) {
@@ -651,11 +659,12 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
     int lvl = BBBoostLevel();
     size_t fl = strlen(kBBMainScaleFrom), tl = strlen(kBBMainScaleTo);
     int mainHit = 0;
-    if (fl == tl && fl <= n) {
+    // v51: 新块比原块短 14B，必须先 memmove 把 p+fl 之后的数据左移 14B 到 p+tl，
+    // 再由后面 19 处 dtCaps 替换（净 +14B）精确补回，总长严格守恒。
+    if (fl > tl && (fl - tl) == 14 && fl <= n) {
         uint8_t *p = (uint8_t *)BBMemmem(buf, n, kBBMainScaleFrom, fl);
         if (p) {
             NSUInteger off = (NSUInteger)(p - buf);
-            // (A) 先左移 14B，再写入 937B 新块，绝不留下尾部残留
             memmove(p + tl, p + fl, n - off - fl);
             memcpy(p, kBBMainScaleTo, tl);
             uint8_t *ins = (uint8_t *)BBMemmem(p, 60, "e*=3;", 5);
@@ -663,13 +672,17 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
             mainHit = 1;
         }
     }
+    if (!mainHit) {
+        BBLog(@"[boost] ERROR main block not found (fl=%zu tl=%zu) - abort dtCaps", fl, tl);
+        return 0;
+    }
     char cap[32];
     snprintf(cap, sizeof(cap), "e=Math.min(e*%d,.2)", lvl);
-    // (B) 只在有效数据区 [0, n-14) 内搜索；累积右移 14B 后正好填满 n
-    NSUInteger valid = n - (mainHit ? (NSUInteger)(fl - tl) : 0);
-    int c1 = BBReplaceAllInPlace(buf, valid, "e=Math.min(e,.02)",  cap);
-    int c2 = BBReplaceAllInPlace(buf, valid, "e=Math.min(e,.033)", cap);
-    int c3 = BBReplaceAllInPlace(buf, valid, "e=Math.min(e,.05)",  cap);
+    // (B) 主块已左移 14B，有效上界 n-14；19 处 dtCaps 从后往前累计右移 14B，恰好回到 n
+    NSUInteger valid = n - (NSUInteger)(fl - tl);
+    int c1 = BBReplaceAllInPlace(buf, &valid, "e=Math.min(e,.02)",  cap);
+    int c2 = BBReplaceAllInPlace(buf, &valid, "e=Math.min(e,.033)", cap);
+    int c3 = BBReplaceAllInPlace(buf, &valid, "e=Math.min(e,.05)",  cap);
     BBLog(@"[boost] global x%d main=%d dtCaps=%d/%d/%d total=%d",
           lvl, mainHit, c1, c2, c3, mainHit + c1 + c2 + c3);
     return mainHit + c1 + c2 + c3;
@@ -1642,6 +1655,7 @@ static void BBApplySpeedUI(double s);
     if (v < 2) v = 2;
     if (v > 4) v = 4;
     [ud setInteger:v forKey:@"BBBoostLevel"];
+    [ud setBool:YES forKey:@"BBBoostOn"];  // v51: 点档位即表示启用，清除历史 1x 关闭状态
     [ud synchronize];
     [self refreshLabel];
     BBLog(@"[boost] level -> %ldx (re-enter game to apply)", (long)v);
@@ -2050,7 +2064,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v50 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v51 (global 2/3/4x speed: main dt + 19 dtCaps, byte-exact) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
