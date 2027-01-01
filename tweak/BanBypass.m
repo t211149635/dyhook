@@ -569,16 +569,21 @@ static const void *BBMemmem(const void *hay, size_t hlen, const void *nee, size_
 // 因此 game.js 总长度不变、不触发任何长度/哈希校验，也不注入任何代码、不碰原生时钟。
 // 单次进程内只执行一次（gBBBoostDone），绝不会二次翻倍。
 static int gBBBoostDone = 0;
+
+// v47 唯一真正的关卡主循环倍率开关（game.js 中唯一命中，117B 严格等长）：
+// 原：he.j5o20z8a=function(){var e=!0;(I.getTreeAllObjects().length>0||g.jubkchpg().length>0)&&(e=!1),this.timeScale=e?D:1}
+//     D = e("SQTimeScale",4) 常量；场上有树/特殊物体时 timeScale 直接掉回 1，关卡时间轴 lifeTime 不加速。
+// 改：he.j5o20z8a=function(){this.timeScale=12} + 空格补齐到 117B
+//     主循环 he.m2m9pd2u 每帧调用 A.nex17ss7(e*this.timeScale) 与 u.e9fju277(e*this.timeScale)，
+//     直接驱动 lifeTime（出怪波次 hdb7fpc6、移动门 ca23ehl7、场景事件 py0dvrix、倒计时 ws8viroc）。
+static const char *kBBMainScaleFrom =
+    "he.j5o20z8a=function(){var e=!0;(I.getTreeAllObjects().length>0||g.jubkchpg().length>0)&&(e=!1),this.timeScale=e?D:1}";
+static const char *kBBMainScaleTo =
+    "he.j5o20z8a=function(){this.timeScale=12}                                                                            ";
+
+// 只保留 speed: x2（移动门/子弹/敌人移动速度），严格保持数字字节长度
 static const struct { const char *k; size_t kl; double mul; } kBBBoostKeys[] = {
-    {"speed:",         6,  2.0},   // 125->250, 100->200, 90->180
-    {"time:",          5,  0.5},   // 关卡时间轴 272->136, 18-> 9
-    {"spaceTime:",    10,  0.5},   // 出怪间隔 .5->.2
-    {"duration:",      9,  0.5},   // 持续时长
-    {"atkCd:",         6,  0.5},   // 攻击冷却 .5->.2
-    {"interval:",      9,  0.5},   // 间隔
-    {"fireInterval:", 13,  0.5},   // 射速间隔 .15->.08
-    {"delay:",         6,  0.5},   // 延迟
-    {"cd:",            3,  0.5},   // 冷却
+    {"speed:",         6,  2.0},
 };
 
 // 把数值 nv 格式化成不超过 maxLen 的字串，尽量保持原小数风格（.5 不带前导 0）
@@ -587,7 +592,6 @@ static int BBFormatBoostNum(double nv, int dots, int maxLen, char *out) {
         for (int dec = dots; dec >= 0; dec--) {
             char tmp[24];
             snprintf(tmp, sizeof(tmp), "%.*f", dec, nv);
-            // 原串以 '.' 开头时去掉 "0." 前缀，保持 .x 风格
             if (tmp[0] == '0' && tmp[1] == '.') memmove(tmp, tmp + 1, strlen(tmp));
             if ((int)strlen(tmp) <= maxLen) {
                 strcpy(out, tmp);
@@ -607,7 +611,7 @@ static int BBFormatBoostNum(double nv, int dots, int maxLen, char *out) {
 static int BBBoostAll(uint8_t *buf, NSUInteger n) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if ([ud objectForKey:@"BBBoostOn"] && ![ud boolForKey:@"BBBoostOn"]) {
-        BBLog(@"[boost] disabled by user (BBSpeedMode=1x)");
+        BBLog(@"[boost] disabled by user (1x, original game.js kept)");
         return 0;
     }
     if (__atomic_exchange_n(&gBBBoostDone, 1, __ATOMIC_ACQ_REL)) {
@@ -615,39 +619,25 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
         return 0;
     }
 
-    // 硬编码内置全局倍率（严格等长）
-    static const char *hardFrom[] = {
-        "this.defaultTimeScale=1.5,this.timeScale=this.defaultTimeScale",
-        "this.timeScaleMap={1:1,2:1.3,3:3}"
-    };
-    static const char *hardTo[] = {
-        "this.defaultTimeScale=9.5,this.timeScale=this.defaultTimeScale",
-        "this.timeScaleMap={1:3,2:6.5,3:9}"
-    };
-    int hardHits = 0;
-    for (int h = 0; h < 2; h++) {
-        size_t hl = strlen(hardFrom[h]);
-        for (NSUInteger i = 0; i + hl <= n; i++) {
-            if (memcmp(buf + i, hardFrom[h], hl) == 0) {
-                memcpy(buf + i, hardTo[h], hl);
-                hardHits++;
-                break;
-            }
+    // 1) 主循环时间轴倍率（单点唯一命中，117B 等长）
+    int scaleHit = 0;
+    size_t fl = strlen(kBBMainScaleFrom), tl = strlen(kBBMainScaleTo);
+    if (fl == tl) {
+        uint8_t *p = (uint8_t *)BBMemmem(buf, n, kBBMainScaleFrom, fl);
+        if (p) {
+            memcpy(p, kBBMainScaleTo, tl);
+            scaleHit = 1;
         }
     }
+    BBLog(@"[boost] mainScale hit=%d fromLen=%lu toLen=%lu timeScale=12",
+          scaleHit, (unsigned long)fl, (unsigned long)tl);
 
-    // 数值字段单次线性扫描；每个匹配位置只处理一个 key，跳过整个数字，绝不二次改写
-    int counts[9] = {0};
+    // 2) speed: x2（单次线性扫描，前导空格补位保持字节长度不变）
+    int speedHits = 0;
     NSUInteger i = 0;
-    static const int nKeys = (int)(sizeof(kBBBoostKeys) / sizeof(kBBBoostKeys[0]));
-    while (i + 3 < n) {
-        int ki = -1;
-        for (int k = 0; k < nKeys; k++) {
-            size_t kl = kBBBoostKeys[k].kl;
-            if (i + kl < n && memcmp(buf + i, kBBBoostKeys[k].k, kl) == 0) { ki = k; break; }
-        }
-        if (ki < 0) { i++; continue; }
-        size_t kl = kBBBoostKeys[ki].kl;
+    const size_t kl = 6;
+    while (i + kl < n) {
+        if (memcmp(buf + i, "speed:", kl) != 0) { i++; continue; }
         NSUInteger j = i + kl;
         while (j < n && buf[j] == ' ') j++;
         NSUInteger s = j;
@@ -663,23 +653,19 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
         char num[16];
         memcpy(num, buf + s, L);
         num[L] = 0;
-        double v = strtod(num, NULL);
-        double nv = v * kBBBoostKeys[ki].mul;
+        double nv = strtod(num, NULL) * 2.0;
         char out[16];
         int ol = BBFormatBoostNum(nv, dots, (int)L, out);
         if (ol > 0 && ol <= (int)L) {
-            // 前导空格补齐，保持该字段总字节长度完全不变
             for (int pad = 0; pad < (int)L - ol; pad++) buf[s + pad] = ' ';
             memcpy(buf + s + (L - ol), out, (size_t)ol);
-            counts[ki]++;
+            speedHits++;
         }
         i = j;
     }
-    int total = 0;
-    for (int k = 0; k < nKeys; k++) total += counts[k];
-    BBLog(@"[boost] equal-length fields total=%d hard=%d speed=%d time=%d spaceTime=%d atkCd=%d duration=%d cd=%d interval=%d fireInterval=%d delay=%d",
-          total, hardHits, counts[0], counts[1], counts[2], counts[5], counts[3], counts[8], counts[6], counts[7], counts[4]);
-    return total;
+    BBLog(@"[boost] equal-length speed x2=%d mainScale=%d total=%d",
+          speedHits, scaleHit, speedHits + scaleHit);
+    return speedHits + scaleHit;
 }
 
 // 核心：对 p 指向的 n 字节 JS 明文做 P1/P2 等长改写（调用方保证 p 可写、n 在门限内）
@@ -2047,7 +2033,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v46 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v47 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
