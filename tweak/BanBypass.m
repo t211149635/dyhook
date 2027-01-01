@@ -576,10 +576,41 @@ static int gBBBoostDone = 0;
 // 改：he.j5o20z8a=function(){this.timeScale=12} + 空格补齐到 117B
 //     主循环 he.m2m9pd2u 每帧调用 A.nex17ss7(e*this.timeScale) 与 u.e9fju277(e*this.timeScale)，
 //     直接驱动 lifeTime（出怪波次 hdb7fpc6、移动门 ca23ehl7、场景事件 py0dvrix、倒计时 ws8viroc）。
+// v48 真正的全局变速：主循环 he.m2m9pd2u 的入参 e 就是每帧 dt（秒）。
+// 在入口一次性 e*=12，让 15 处下游子系统 + lifeTime 全部统一 12 倍：
+//   L.update(e) / g.m59skra4(e) / w.nhbxtnon(e) / O.mbdhswim(e) / b.ok5gdlpr(e)
+//   S.bi7umtqk(e) / T.d8ha599g(e) / k.bneeuhos(e) / R.jqhwooyq(e) / M.ahgpf1xc(e)
+//   j.py0dvrix(e) / v.s4sc4amz(e) / m.kftpyjbo(e) / W.phgtpp6j(e) / V.suolah40(e)
+//   Rvo.Simulator.instance.doStep(e) / g.k508hlrw(e)
+//   A.nex17ss7(e*this.timeScale) / u.e9fju277(e*this.timeScale)
+// 同时把 he.j5o20z8a 恒定 timeScale=1（去掉「有树就掉回 1 倍」的降速分支），
+// 整段 951B -> 951B 严格等长，其它字节一字不动，不触发长度/哈希校验。
 static const char *kBBMainScaleFrom =
-    "he.j5o20z8a=function(){var e=!0;(I.getTreeAllObjects().length>0||g.jubkchpg().length>0)&&(e=!1),this.timeScale=e?D:1}";
+    "he.m2m9pd2u=function(e){this.j5o20z8a(),I.clear(),L.update(e);var t=A.mc4hwq34()"
+    ";this.um5pk2ab(t);var i=Math.floor(t/5);A.nex17ss7(e*this.timeScale),g.m59skra4("
+    "e),w.nhbxtnon(e),O.mbdhswim(e),b.ok5gdlpr(e),S.bi7umtqk(e),T.d8ha599g(e),k.bneeu"
+    "hos(e),R.jqhwooyq(e),M.ahgpf1xc(e),j.py0dvrix(e),this.curState!=E.ShowSpecialAni"
+    "m&&(v.s4sc4amz(e),m.kftpyjbo(e),W.phgtpp6j(e),V.suolah40(e),u.e9fju277(e*this.ti"
+    "meScale),this.useRvo&&Rvo.Simulator.instance.doStep(e),g.k508hlrw(e),Math.floor("
+    "A.mc4hwq34()/5)!=i&&this.of1ibp5r())},he.al5rlrxe=function(){if(this.useRvo){Rvo"
+    ".Simulator.instance.clear(),Rvo.Simulator.instance.addObstacle([new Rvo.Vector2("
+    "-2e3,-495),new Rvo.Vector2(2e3,-495),new Rvo.Vector2(2e3,-800),new Rvo.Vector2(-"
+    "2e3,-800)]),Rvo.Simulator.instance.processObstacles();Rvo.Simulator.instance.set"
+    "AgentDefaults(4,5,.1,.1,200,20)}},he.j5o20z8a=function(){var e=!0;(I.getTreeAllO"
+    "bjects().length>0||g.jubkchpg().length>0)&&(e=!1),this.timeScale=e?D:1}";
 static const char *kBBMainScaleTo =
-    "he.j5o20z8a=function(){this.timeScale=12}                                                                            ";
+    "he.m2m9pd2u=function(e){e*=12;this.j5o20z8a(),I.clear(),L.update(e);var t=A.mc4h"
+    "wq34();this.um5pk2ab(t);var i=Math.floor(t/5);A.nex17ss7(e*this.timeScale),g.m59"
+    "skra4(e),w.nhbxtnon(e),O.mbdhswim(e),b.ok5gdlpr(e),S.bi7umtqk(e),T.d8ha599g(e),k"
+    ".bneeuhos(e),R.jqhwooyq(e),M.ahgpf1xc(e),j.py0dvrix(e),this.curState!=E.ShowSpec"
+    "ialAnim&&(v.s4sc4amz(e),m.kftpyjbo(e),W.phgtpp6j(e),V.suolah40(e),u.e9fju277(e*t"
+    "his.timeScale),this.useRvo&&Rvo.Simulator.instance.doStep(e),g.k508hlrw(e),Math."
+    "floor(A.mc4hwq34()/5)!=i&&this.of1ibp5r())},he.al5rlrxe=function(){if(this.useRv"
+    "o){Rvo.Simulator.instance.clear(),Rvo.Simulator.instance.addObstacle([new Rvo.Ve"
+    "ctor2(-2e3,-495),new Rvo.Vector2(2e3,-495),new Rvo.Vector2(2e3,-800),new Rvo.Vec"
+    "tor2(-2e3,-800)]),Rvo.Simulator.instance.processObstacles();Rvo.Simulator.instan"
+    "ce.setAgentDefaults(4,5,.1,.1,200,20)}},he.j5o20z8a=function(){this.timeScale=1}"
+    "                                                                       ";
 
 // 把数值 nv 格式化成不超过 maxLen 的字串，尽量保持原小数风格（.5 不带前导 0）
 static int BBFormatBoostNum(double nv, int dots, int maxLen, char *out) {
@@ -614,53 +645,19 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
         return 0;
     }
 
-    // 1) 主循环时间轴倍率（单点唯一命中，117B 等长）
-    int scaleHit = 0;
+    // 全局 dt x12：单点 951B 等长替换，全链路统一变速，不叠加字段补丁
     size_t fl = strlen(kBBMainScaleFrom), tl = strlen(kBBMainScaleTo);
-    if (fl == tl) {
+    int hit = 0;
+    if (fl == tl && fl <= n) {
         uint8_t *p = (uint8_t *)BBMemmem(buf, n, kBBMainScaleFrom, fl);
         if (p) {
             memcpy(p, kBBMainScaleTo, tl);
-            scaleHit = 1;
+            hit = 1;
         }
     }
-    BBLog(@"[boost] mainScale hit=%d fromLen=%lu toLen=%lu timeScale=12",
-          scaleHit, (unsigned long)fl, (unsigned long)tl);
-
-    // 2) speed: x2（单次线性扫描，前导空格补位保持字节长度不变）
-    int speedHits = 0;
-    NSUInteger i = 0;
-    const size_t kl = 6;
-    while (i + kl < n) {
-        if (memcmp(buf + i, "speed:", kl) != 0) { i++; continue; }
-        NSUInteger j = i + kl;
-        while (j < n && buf[j] == ' ') j++;
-        NSUInteger s = j;
-        int digits = 0, dots = 0;
-        while (j < n && ((buf[j] >= '0' && buf[j] <= '9') || (buf[j] == '.' && dots == 0))) {
-            if (buf[j] == '.') dots++;
-            else digits++;
-            j++;
-        }
-        if (digits == 0 || j >= n) { i += kl; continue; }
-        NSUInteger L = j - s;
-        if (L > 8) { i = j; continue; }
-        char num[16];
-        memcpy(num, buf + s, L);
-        num[L] = 0;
-        double nv = strtod(num, NULL) * 2.0;
-        char out[16];
-        int ol = BBFormatBoostNum(nv, dots, (int)L, out);
-        if (ol > 0 && ol <= (int)L) {
-            for (int pad = 0; pad < (int)L - ol; pad++) buf[s + pad] = ' ';
-            memcpy(buf + s + (L - ol), out, (size_t)ol);
-            speedHits++;
-        }
-        i = j;
-    }
-    BBLog(@"[boost] equal-length speed x2=%d mainScale=%d total=%d",
-          speedHits, scaleHit, speedHits + scaleHit);
-    return speedHits + scaleHit;
+    BBLog(@"[boost] global dt x12 hit=%d fromLen=%lu toLen=%lu",
+          hit, (unsigned long)fl, (unsigned long)tl);
+    return hit;
 }
 
 // 核心：对 p 指向的 n 字节 JS 明文做 P1/P2 等长改写（调用方保证 p 可写、n 在门限内）
@@ -1588,7 +1585,7 @@ static void BBApplySpeedUI(double s);
 - (void)refreshLabel {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     BOOL on = !([ud objectForKey:@"BBBoostOn"] && [ud boolForKey:@"BBBoostOn"]);
-    self.spdLabel.text = [NSString stringWithFormat:@"%@ %gx", on ? @"2X" : @"1X", BBSpeedNow()];
+    self.spdLabel.text = [NSString stringWithFormat:@"%@ %gx", on ? @"12X" : @"1X", BBSpeedNow()];
 }
 
 - (void)relayout {
@@ -1665,10 +1662,10 @@ static void BBApplySpeedUI(double s);
     [ud setBool:on forKey:@"BBBoostOn"];
     [ud synchronize];
     [self refreshLabel];
-    BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"2x" : @"1x");
+    BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"12x" : @"1x");
     @try {
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"游戏加速"
-            message:on ? @"已切换为 2x 加速\n退出游戏重进生效" : @"已恢复原速\n退出游戏重进生效"
+            message:on ? @"已切换为 12x 全局变速\n退出游戏重进生效" : @"已恢复原速\n退出游戏重进生效"
             preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:ac animated:YES completion:nil];
@@ -2028,7 +2025,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v47 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v48 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
