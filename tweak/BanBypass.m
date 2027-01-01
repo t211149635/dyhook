@@ -576,18 +576,16 @@ static int gBBBoostDone = 0;
 // 改：he.j5o20z8a=function(){this.timeScale=12} + 空格补齐到 117B
 //     主循环 he.m2m9pd2u 每帧调用 A.nex17ss7(e*this.timeScale) 与 u.e9fju277(e*this.timeScale)，
 //     直接驱动 lifeTime（出怪波次 hdb7fpc6、移动门 ca23ehl7、场景事件 py0dvrix、倒计时 ws8viroc）。
-// v49 全局 3x 变速（主循环 + 全部 Cocos Component.update 同步）：
-// (A) 主循环 he.m2m9pd2u 入参 e 即每帧 dt，入口插 e*=3;，
-//     15 个下游子系统与两条 lifeTime 累加统一 3 倍；
+// v50 全局变速（2x/3x/4x 档位，主循环 + 19 处 Cocos Component.update 同步）：
+// (A) 主循环 he.m2m9pd2u 入参 e 即每帧 dt，入口插 e*=N;，
+//     15 个下游子系统与两条 lifeTime 累加统一 N 倍；
 //     he.j5o20z8a 压成 timeScale=1（去掉「有树就掉回 1 倍」降速分支）。
-//     此块 951B -> 934B，预留 -17B 给 (B) 的增长。
+//     此块 951B -> 937B（-14B），且必须用 memmove 把后续数据左移 14B，
+//     否则原地 memcpy 会在块尾残留 14B 原字符导致 game.js 语法损坏（v49 的根因）。
 // (B) 武器攻击/子弹/怪物走独立 Cocos Component.update(dt) 链，dt 被
-//     e=Math.min(e,.02/.033/.05) 钳制且不受 (A) 影响，这就是 v48 武器
-//     攻速不变的根因。19 处钳制点统一改为 e*3 并放宽上限：
-//       e=Math.min(e,.02)  -> e=Math.min(e*3,.1)   (11 处, +1B)
-//       e=Math.min(e,.033) -> e=Math.min(e*3,.1)   (5 处,  +0B)
-//       e=Math.min(e,.05)  -> e=Math.min(e*3,.15)  (3 处,  +2B)
-//     合计 +17B，与 (A) 的 -17B 抵消，game.js 总长严格不变。
+//     e=Math.min(e,.02/.033/.05) 钳制且不受 (A) 影响。19 处统一改为
+//     e=Math.min(e*N,.2)，合计 +14B，与 (A) 精确抵消，总长严格不变。
+//     档位 N 为 1 位数字（2/3/4），替换只改单字节，长度恒定。
 static const char *kBBMainScaleFrom =
     "he.m2m9pd2u=function(e){this.j5o20z8a(),I.clear(),L.update(e);var t=A.mc4hwq34()"
     ";this.um5pk2ab(t);var i=Math.floor(t/5);A.nex17ss7(e*this.timeScale),g.m59skra4("
@@ -613,9 +611,9 @@ static const char *kBBMainScaleTo =
     "tor2(-2e3,-495),new Rvo.Vector2(2e3,-495),new Rvo.Vector2(2e3,-800),new Rvo.Vect"
     "or2(-2e3,-800)]),Rvo.Simulator.instance.processObstacles();Rvo.Simulator.instanc"
     "e.setAgentDefaults(4,5,.1,.1,200,20)}},he.j5o20z8a=function(){this.timeScale=1} "
-    "                                                      ";
+    "                                                         ";
 
-// 从后往前逐处精确替换，避开 memmove 造成的偏移漂移；调用方保证容量足够
+// 从后往前逐处精确替换，避开 memmove 造成的偏移漂移
 static int BBReplaceAllInPlace(uint8_t *buf, NSUInteger n, const char *from, const char *to) {
     size_t fl = strlen(from), tl = strlen(to);
     int hits = 0;
@@ -632,6 +630,14 @@ static int BBReplaceAllInPlace(uint8_t *buf, NSUInteger n, const char *from, con
     return hits;
 }
 
+static int BBBoostLevel(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger v = [ud objectForKey:@"BBBoostLevel"] ? [ud integerForKey:@"BBBoostLevel"] : 3;
+    if (v < 2) v = 2;
+    if (v > 4) v = 4;
+    return (int)v;
+}
+
 static int BBBoostAll(uint8_t *buf, NSUInteger n) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if ([ud objectForKey:@"BBBoostOn"] && ![ud boolForKey:@"BBBoostOn"]) {
@@ -642,20 +648,30 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
         BBLog(@"[boost] already applied this process");
         return 0;
     }
-
-    // (A) 先缩 17B
+    int lvl = BBBoostLevel();
     size_t fl = strlen(kBBMainScaleFrom), tl = strlen(kBBMainScaleTo);
     int mainHit = 0;
     if (fl == tl && fl <= n) {
         uint8_t *p = (uint8_t *)BBMemmem(buf, n, kBBMainScaleFrom, fl);
-        if (p) { memcpy(p, kBBMainScaleTo, tl); mainHit = 1; }
+        if (p) {
+            NSUInteger off = (NSUInteger)(p - buf);
+            // (A) 先左移 14B，再写入 937B 新块，绝不留下尾部残留
+            memmove(p + tl, p + fl, n - off - fl);
+            memcpy(p, kBBMainScaleTo, tl);
+            uint8_t *ins = (uint8_t *)BBMemmem(p, 60, "e*=3;", 5);
+            if (ins) ins[3] = (uint8_t)('0' + lvl);
+            mainHit = 1;
+        }
     }
-    // (B) 再补 17B：19 处 Cocos Component.update dt 钳制同步 x3
-    int c1 = BBReplaceAllInPlace(buf, n, "e=Math.min(e,.02)",  "e=Math.min(e*3,.1)");
-    int c2 = BBReplaceAllInPlace(buf, n, "e=Math.min(e,.033)", "e=Math.min(e*3,.1)");
-    int c3 = BBReplaceAllInPlace(buf, n, "e=Math.min(e,.05)",  "e=Math.min(e*3,.15)");
-    BBLog(@"[boost] global x3 main=%d dtCaps=%d/%d/%d total=%d",
-          mainHit, c1, c2, c3, mainHit + c1 + c2 + c3);
+    char cap[32];
+    snprintf(cap, sizeof(cap), "e=Math.min(e*%d,.2)", lvl);
+    // (B) 只在有效数据区 [0, n-14) 内搜索；累积右移 14B 后正好填满 n
+    NSUInteger valid = n - (mainHit ? (NSUInteger)(fl - tl) : 0);
+    int c1 = BBReplaceAllInPlace(buf, valid, "e=Math.min(e,.02)",  cap);
+    int c2 = BBReplaceAllInPlace(buf, valid, "e=Math.min(e,.033)", cap);
+    int c3 = BBReplaceAllInPlace(buf, valid, "e=Math.min(e,.05)",  cap);
+    BBLog(@"[boost] global x%d main=%d dtCaps=%d/%d/%d total=%d",
+          lvl, mainHit, c1, c2, c3, mainHit + c1 + c2 + c3);
     return mainHit + c1 + c2 + c3;
 }
 
@@ -1582,9 +1598,18 @@ static void BBApplySpeedUI(double s);
 }
 
 - (void)refreshLabel {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    BOOL on = !([ud objectForKey:@"BBBoostOn"] && [ud boolForKey:@"BBBoostOn"]);
-    self.spdLabel.text = [NSString stringWithFormat:@"%@ %gx", on ? @"3X" : @"1X", BBSpeedNow()];
+    BOOL on = ![[NSUserDefaults standardUserDefaults] objectForKey:@"BBBoostOn"] ||
+              [[NSUserDefaults standardUserDefaults] boolForKey:@"BBBoostOn"];
+    self.spdLabel.text = on ? [NSString stringWithFormat:@"%dX", BBBoostLevel()] : @"1X";
+}
+- (void)showTip:(NSString *)s {
+    NSString *old = self.spdLabel.text;
+    self.spdLabel.text = s;
+    __weak BBPanelVC *w = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (w) [w refreshLabel];
+    });
+    (void)old;
 }
 
 - (void)relayout {
@@ -1612,7 +1637,14 @@ static void BBApplySpeedUI(double s);
 }
 
 - (void)bumpStep:(double)d {
-    BBApplySpeedUI(BBSpeedNow() + d);
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger v = BBBoostLevel() + (d > 0 ? 1 : -1);
+    if (v < 2) v = 2;
+    if (v > 4) v = 4;
+    [ud setInteger:v forKey:@"BBBoostLevel"];
+    [ud synchronize];
+    [self refreshLabel];
+    BBLog(@"[boost] level -> %ldx (re-enter game to apply)", (long)v);
 }
 
 - (void)startRepeat:(double)d {
@@ -1661,14 +1693,8 @@ static void BBApplySpeedUI(double s);
     [ud setBool:on forKey:@"BBBoostOn"];
     [ud synchronize];
     [self refreshLabel];
-    BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"3x" : @"1x");
-    @try {
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"游戏加速"
-            message:on ? @"已切换为 3x 全局变速\n退出游戏重进生效" : @"已恢复原速\n退出游戏重进生效"
-            preferredStyle:UIAlertControllerStyleAlert];
-        [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:ac animated:YES completion:nil];
-    } @catch (NSException *e) { }
+    [self showTip:on ? @"已开" : @"原速"];
+    BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"on" : @"1x");
 }
 - (void)onPan:(UIPanGestureRecognizer *)g {
     UIWindow *w = gBBPanelWin;
@@ -2024,7 +2050,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v49 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v50 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
