@@ -581,11 +581,6 @@ static const char *kBBMainScaleFrom =
 static const char *kBBMainScaleTo =
     "he.j5o20z8a=function(){this.timeScale=12}                                                                            ";
 
-// 只保留 speed: x2（移动门/子弹/敌人移动速度），严格保持数字字节长度
-static const struct { const char *k; size_t kl; double mul; } kBBBoostKeys[] = {
-    {"speed:",         6,  2.0},
-};
-
 // 把数值 nv 格式化成不超过 maxLen 的字串，尽量保持原小数风格（.5 不带前导 0）
 static int BBFormatBoostNum(double nv, int dots, int maxLen, char *out) {
     if (dots > 0) {
