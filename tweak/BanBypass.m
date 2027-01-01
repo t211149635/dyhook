@@ -569,6 +569,10 @@ static const void *BBMemmem(const void *hay, size_t hlen, const void *nee, size_
 // 因此 game.js 总长度不变、不触发任何长度/哈希校验，也不注入任何代码、不碰原生时钟。
 // 单次进程内只执行一次（gBBBoostDone），绝不会二次翻倍。
 static int gBBBoostDone = 0;
+// v52: 0=未运行 1=补丁命中 2=用户关闭 3=主块未命中 4=本进程已应用
+static int gBBBoostStatus = 0;
+static int gBBBoostHits = 0;
+static UIWindow *gBBPanelWin = nil;  // v52: 前置到此处，供 BBBoostAll 刷新面板标记
 
 // v47 唯一真正的关卡主循环倍率开关（game.js 中唯一命中，117B 严格等长）：
 // 原：he.j5o20z8a=function(){var e=!0;(I.getTreeAllObjects().length>0||g.jubkchpg().length>0)&&(e=!1),this.timeScale=e?D:1}
@@ -649,10 +653,12 @@ static int BBBoostLevel(void) {
 static int BBBoostAll(uint8_t *buf, NSUInteger n) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if ([ud objectForKey:@"BBBoostOn"] && ![ud boolForKey:@"BBBoostOn"]) {
+        gBBBoostStatus = 2;
         BBLog(@"[boost] disabled by user (1x, original game.js kept)");
         return 0;
     }
     if (__atomic_exchange_n(&gBBBoostDone, 1, __ATOMIC_ACQ_REL)) {
+        gBBBoostStatus = 4;
         BBLog(@"[boost] already applied this process");
         return 0;
     }
@@ -673,7 +679,9 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
         }
     }
     if (!mainHit) {
-        BBLog(@"[boost] ERROR main block not found (fl=%zu tl=%zu) - abort dtCaps", fl, tl);
+        gBBBoostStatus = 3;
+        BBLog(@"[boost] ERROR main block not found (fl=%zu tl=%zu n=%lu) - abort dtCaps",
+              fl, tl, (unsigned long)n);
         return 0;
     }
     char cap[32];
@@ -683,9 +691,16 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
     int c1 = BBReplaceAllInPlace(buf, &valid, "e=Math.min(e,.02)",  cap);
     int c2 = BBReplaceAllInPlace(buf, &valid, "e=Math.min(e,.033)", cap);
     int c3 = BBReplaceAllInPlace(buf, &valid, "e=Math.min(e,.05)",  cap);
+    gBBBoostHits = mainHit + c1 + c2 + c3;
+    gBBBoostStatus = 1;
     BBLog(@"[boost] global x%d main=%d dtCaps=%d/%d/%d total=%d",
-          lvl, mainHit, c1, c2, c3, mainHit + c1 + c2 + c3);
-    return mainHit + c1 + c2 + c3;
+          lvl, mainHit, c1, c2, c3, gBBBoostHits);
+    // 同步刷新悬浮窗命中标记，无需导出日志即可看到 ✓ / ✗
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id vc = gBBPanelWin.rootViewController;
+        if ([vc respondsToSelector:@selector(refreshLabel)]) [vc performSelector:@selector(refreshLabel)];
+    });
+    return gBBBoostHits;
 }
 
 // 核心：对 p 指向的 n 字节 JS 明文做 P1/P2 等长改写（调用方保证 p 可写、n 在门限内）
@@ -1545,7 +1560,6 @@ static void BBSetSpeed(double s) {
     BBPushJSSpeed(s);
 }
 
-static UIWindow *gBBPanelWin = nil;
 @class BBPanelVC;
 static BBPanelVC *gBBPanelVC = nil;
 
@@ -1613,7 +1627,10 @@ static void BBApplySpeedUI(double s);
 - (void)refreshLabel {
     BOOL on = ![[NSUserDefaults standardUserDefaults] objectForKey:@"BBBoostOn"] ||
               [[NSUserDefaults standardUserDefaults] boolForKey:@"BBBoostOn"];
-    self.spdLabel.text = on ? [NSString stringWithFormat:@"%dX", BBBoostLevel()] : @"1X";
+    // v52: 直接把补丁命中结果标在面板上，✓=已命中20处 / ✗=被关或未命中，无需导出日志
+    NSString *mark = (gBBBoostStatus == 1) ? [NSString stringWithFormat:@"✓%d", gBBBoostHits] :
+                     ((gBBBoostStatus == 2 || gBBBoostStatus == 3) ? @"✗" : @"");
+    self.spdLabel.text = on ? [NSString stringWithFormat:@"%dX%@", BBBoostLevel(), mark] : @"1X";
 }
 - (void)showTip:(NSString *)s {
     NSString *old = self.spdLabel.text;
@@ -2064,7 +2081,15 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v51 (global 2/3/4x speed: main dt + 19 dtCaps, byte-exact) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        NSUserDefaults *ud0 = [NSUserDefaults standardUserDefaults];
+        if (![ud0 objectForKey:@"BBBoostInitV52"]) {
+            [ud0 setBool:YES forKey:@"BBBoostOn"];   // v52: 清除历史版本遗留的 1x 关闭态
+            [ud0 setInteger:3 forKey:@"BBBoostLevel"];
+            [ud0 setBool:YES forKey:@"BBBoostInitV52"];
+            [ud0 synchronize];
+            BBLog(@"[boost] v52 first-run defaults: BBBoostOn=YES BBBoostLevel=3");
+        }
+        BBLog(@"==== BanBypass v52 (global 2/3/4x speed + on-panel hit status) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
