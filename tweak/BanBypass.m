@@ -576,15 +576,18 @@ static int gBBBoostDone = 0;
 // 改：he.j5o20z8a=function(){this.timeScale=12} + 空格补齐到 117B
 //     主循环 he.m2m9pd2u 每帧调用 A.nex17ss7(e*this.timeScale) 与 u.e9fju277(e*this.timeScale)，
 //     直接驱动 lifeTime（出怪波次 hdb7fpc6、移动门 ca23ehl7、场景事件 py0dvrix、倒计时 ws8viroc）。
-// v48 真正的全局变速：主循环 he.m2m9pd2u 的入参 e 就是每帧 dt（秒）。
-// 在入口一次性 e*=12，让 15 处下游子系统 + lifeTime 全部统一 12 倍：
-//   L.update(e) / g.m59skra4(e) / w.nhbxtnon(e) / O.mbdhswim(e) / b.ok5gdlpr(e)
-//   S.bi7umtqk(e) / T.d8ha599g(e) / k.bneeuhos(e) / R.jqhwooyq(e) / M.ahgpf1xc(e)
-//   j.py0dvrix(e) / v.s4sc4amz(e) / m.kftpyjbo(e) / W.phgtpp6j(e) / V.suolah40(e)
-//   Rvo.Simulator.instance.doStep(e) / g.k508hlrw(e)
-//   A.nex17ss7(e*this.timeScale) / u.e9fju277(e*this.timeScale)
-// 同时把 he.j5o20z8a 恒定 timeScale=1（去掉「有树就掉回 1 倍」的降速分支），
-// 整段 951B -> 951B 严格等长，其它字节一字不动，不触发长度/哈希校验。
+// v49 全局 3x 变速（主循环 + 全部 Cocos Component.update 同步）：
+// (A) 主循环 he.m2m9pd2u 入参 e 即每帧 dt，入口插 e*=3;，
+//     15 个下游子系统与两条 lifeTime 累加统一 3 倍；
+//     he.j5o20z8a 压成 timeScale=1（去掉「有树就掉回 1 倍」降速分支）。
+//     此块 951B -> 934B，预留 -17B 给 (B) 的增长。
+// (B) 武器攻击/子弹/怪物走独立 Cocos Component.update(dt) 链，dt 被
+//     e=Math.min(e,.02/.033/.05) 钳制且不受 (A) 影响，这就是 v48 武器
+//     攻速不变的根因。19 处钳制点统一改为 e*3 并放宽上限：
+//       e=Math.min(e,.02)  -> e=Math.min(e*3,.1)   (11 处, +1B)
+//       e=Math.min(e,.033) -> e=Math.min(e*3,.1)   (5 处,  +0B)
+//       e=Math.min(e,.05)  -> e=Math.min(e*3,.15)  (3 处,  +2B)
+//     合计 +17B，与 (A) 的 -17B 抵消，game.js 总长严格不变。
 static const char *kBBMainScaleFrom =
     "he.m2m9pd2u=function(e){this.j5o20z8a(),I.clear(),L.update(e);var t=A.mc4hwq34()"
     ";this.um5pk2ab(t);var i=Math.floor(t/5);A.nex17ss7(e*this.timeScale),g.m59skra4("
@@ -599,39 +602,34 @@ static const char *kBBMainScaleFrom =
     "AgentDefaults(4,5,.1,.1,200,20)}},he.j5o20z8a=function(){var e=!0;(I.getTreeAllO"
     "bjects().length>0||g.jubkchpg().length>0)&&(e=!1),this.timeScale=e?D:1}";
 static const char *kBBMainScaleTo =
-    "he.m2m9pd2u=function(e){e*=12;this.j5o20z8a(),I.clear(),L.update(e);var t=A.mc4h"
-    "wq34();this.um5pk2ab(t);var i=Math.floor(t/5);A.nex17ss7(e*this.timeScale),g.m59"
-    "skra4(e),w.nhbxtnon(e),O.mbdhswim(e),b.ok5gdlpr(e),S.bi7umtqk(e),T.d8ha599g(e),k"
-    ".bneeuhos(e),R.jqhwooyq(e),M.ahgpf1xc(e),j.py0dvrix(e),this.curState!=E.ShowSpec"
-    "ialAnim&&(v.s4sc4amz(e),m.kftpyjbo(e),W.phgtpp6j(e),V.suolah40(e),u.e9fju277(e*t"
-    "his.timeScale),this.useRvo&&Rvo.Simulator.instance.doStep(e),g.k508hlrw(e),Math."
-    "floor(A.mc4hwq34()/5)!=i&&this.of1ibp5r())},he.al5rlrxe=function(){if(this.useRv"
-    "o){Rvo.Simulator.instance.clear(),Rvo.Simulator.instance.addObstacle([new Rvo.Ve"
-    "ctor2(-2e3,-495),new Rvo.Vector2(2e3,-495),new Rvo.Vector2(2e3,-800),new Rvo.Vec"
-    "tor2(-2e3,-800)]),Rvo.Simulator.instance.processObstacles();Rvo.Simulator.instan"
-    "ce.setAgentDefaults(4,5,.1,.1,200,20)}},he.j5o20z8a=function(){this.timeScale=1}"
-    "                                                                       ";
+    "he.m2m9pd2u=function(e){e*=3;this.j5o20z8a(),I.clear(),L.update(e);var t=A.mc4hw"
+    "q34();this.um5pk2ab(t);var i=Math.floor(t/5);A.nex17ss7(e*this.timeScale),g.m59s"
+    "kra4(e),w.nhbxtnon(e),O.mbdhswim(e),b.ok5gdlpr(e),S.bi7umtqk(e),T.d8ha599g(e),k."
+    "bneeuhos(e),R.jqhwooyq(e),M.ahgpf1xc(e),j.py0dvrix(e),this.curState!=E.ShowSpeci"
+    "alAnim&&(v.s4sc4amz(e),m.kftpyjbo(e),W.phgtpp6j(e),V.suolah40(e),u.e9fju277(e*th"
+    "is.timeScale),this.useRvo&&Rvo.Simulator.instance.doStep(e),g.k508hlrw(e),Math.f"
+    "loor(A.mc4hwq34()/5)!=i&&this.of1ibp5r())},he.al5rlrxe=function(){if(this.useRvo"
+    "){Rvo.Simulator.instance.clear(),Rvo.Simulator.instance.addObstacle([new Rvo.Vec"
+    "tor2(-2e3,-495),new Rvo.Vector2(2e3,-495),new Rvo.Vector2(2e3,-800),new Rvo.Vect"
+    "or2(-2e3,-800)]),Rvo.Simulator.instance.processObstacles();Rvo.Simulator.instanc"
+    "e.setAgentDefaults(4,5,.1,.1,200,20)}},he.j5o20z8a=function(){this.timeScale=1} "
+    "                                                      ";
 
-// 把数值 nv 格式化成不超过 maxLen 的字串，尽量保持原小数风格（.5 不带前导 0）
-static int BBFormatBoostNum(double nv, int dots, int maxLen, char *out) {
-    if (dots > 0) {
-        for (int dec = dots; dec >= 0; dec--) {
-            char tmp[24];
-            snprintf(tmp, sizeof(tmp), "%.*f", dec, nv);
-            if (tmp[0] == '0' && tmp[1] == '.') memmove(tmp, tmp + 1, strlen(tmp));
-            if ((int)strlen(tmp) <= maxLen) {
-                strcpy(out, tmp);
-                return (int)strlen(tmp);
-            }
-        }
+// 从后往前逐处精确替换，避开 memmove 造成的偏移漂移；调用方保证容量足够
+static int BBReplaceAllInPlace(uint8_t *buf, NSUInteger n, const char *from, const char *to) {
+    size_t fl = strlen(from), tl = strlen(to);
+    int hits = 0;
+    NSUInteger end = n;
+    while (end >= fl) {
+        uint8_t *p = (uint8_t *)BBMemmem(buf, end, from, fl);
+        if (!p) break;
+        NSUInteger off = (NSUInteger)(p - buf);
+        if (tl != fl) memmove(p + tl, p + fl, end - off - fl);
+        memcpy(p, to, tl);
+        hits++;
+        end = off;
     }
-    char tmp[24];
-    snprintf(tmp, sizeof(tmp), "%.0f", nv);
-    if ((int)strlen(tmp) <= maxLen) {
-        strcpy(out, tmp);
-        return (int)strlen(tmp);
-    }
-    return 0;
+    return hits;
 }
 
 static int BBBoostAll(uint8_t *buf, NSUInteger n) {
@@ -645,19 +643,20 @@ static int BBBoostAll(uint8_t *buf, NSUInteger n) {
         return 0;
     }
 
-    // 全局 dt x12：单点 951B 等长替换，全链路统一变速，不叠加字段补丁
+    // (A) 先缩 17B
     size_t fl = strlen(kBBMainScaleFrom), tl = strlen(kBBMainScaleTo);
-    int hit = 0;
+    int mainHit = 0;
     if (fl == tl && fl <= n) {
         uint8_t *p = (uint8_t *)BBMemmem(buf, n, kBBMainScaleFrom, fl);
-        if (p) {
-            memcpy(p, kBBMainScaleTo, tl);
-            hit = 1;
-        }
+        if (p) { memcpy(p, kBBMainScaleTo, tl); mainHit = 1; }
     }
-    BBLog(@"[boost] global dt x12 hit=%d fromLen=%lu toLen=%lu",
-          hit, (unsigned long)fl, (unsigned long)tl);
-    return hit;
+    // (B) 再补 17B：19 处 Cocos Component.update dt 钳制同步 x3
+    int c1 = BBReplaceAllInPlace(buf, n, "e=Math.min(e,.02)",  "e=Math.min(e*3,.1)");
+    int c2 = BBReplaceAllInPlace(buf, n, "e=Math.min(e,.033)", "e=Math.min(e*3,.1)");
+    int c3 = BBReplaceAllInPlace(buf, n, "e=Math.min(e,.05)",  "e=Math.min(e*3,.15)");
+    BBLog(@"[boost] global x3 main=%d dtCaps=%d/%d/%d total=%d",
+          mainHit, c1, c2, c3, mainHit + c1 + c2 + c3);
+    return mainHit + c1 + c2 + c3;
 }
 
 // 核心：对 p 指向的 n 字节 JS 明文做 P1/P2 等长改写（调用方保证 p 可写、n 在门限内）
@@ -1585,7 +1584,7 @@ static void BBApplySpeedUI(double s);
 - (void)refreshLabel {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     BOOL on = !([ud objectForKey:@"BBBoostOn"] && [ud boolForKey:@"BBBoostOn"]);
-    self.spdLabel.text = [NSString stringWithFormat:@"%@ %gx", on ? @"12X" : @"1X", BBSpeedNow()];
+    self.spdLabel.text = [NSString stringWithFormat:@"%@ %gx", on ? @"3X" : @"1X", BBSpeedNow()];
 }
 
 - (void)relayout {
@@ -1662,10 +1661,10 @@ static void BBApplySpeedUI(double s);
     [ud setBool:on forKey:@"BBBoostOn"];
     [ud synchronize];
     [self refreshLabel];
-    BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"12x" : @"1x");
+    BBLog(@"[boost] switch -> %@ (re-enter game to apply)", on ? @"3x" : @"1x");
     @try {
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"游戏加速"
-            message:on ? @"已切换为 12x 全局变速\n退出游戏重进生效" : @"已恢复原速\n退出游戏重进生效"
+            message:on ? @"已切换为 3x 全局变速\n退出游戏重进生效" : @"已恢复原速\n退出游戏重进生效"
             preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:ac animated:YES completion:nil];
@@ -2025,7 +2024,7 @@ __attribute__((constructor)) static void BBInit(void) {
         strncpy(gBBCrashPath, crashLog.UTF8String ?: "", sizeof(gBBCrashPath) - 1);
         BBInstallCrashHandler();
         NSBundle *b = [NSBundle mainBundle];
-        BBLog(@"==== BanBypass v48 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
+        BBLog(@"==== BanBypass v49 (toggleable 2x equal-length game speed boost + native panel) loaded: pid=%d bundle=%@ ver=%@/%@ ====",
               getpid(), b.bundleIdentifier,
               [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
               [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
